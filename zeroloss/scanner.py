@@ -19,7 +19,7 @@ from zeroloss.chain import SUPPLY
 from zeroloss.db import connect
 from zeroloss.rules import LAGOS, SCANNER_RULES, evaluate
 from zeroloss.status import STATE, serve
-from zeroloss.telegram import HELP, alert, poll
+from zeroloss.telegram import HELP, alert, poll, set_menu
 from zeroloss.trader import Trader
 
 FEED = "wss://pumpportal.fun/api/data"
@@ -247,6 +247,10 @@ class App:
     async def commands(self):
         if not os.environ.get("TELEGRAM_BOT_TOKEN"):
             return
+        try:
+            await asyncio.to_thread(set_menu)
+        except Exception as e:
+            print(f"telegram menu error: {e}", file=sys.stderr)
         offset = None
         while True:
             try:

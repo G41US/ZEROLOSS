@@ -42,6 +42,14 @@ def alert(text):
         print(f"telegram error: {e}", file=sys.stderr)
 
 
+def set_menu():
+    """Show every command in Telegram's ☰ menu next to the message box."""
+    cmds = [{"command": l.split()[0][1:], "description": l.split(" - ", 1)[1]}
+            for l in HELP.splitlines()[1:]]
+    _call("setMyCommands", commands=json.dumps(cmds))
+    _call("setChatMenuButton", menu_button=json.dumps({"type": "commands"}))
+
+
 def poll(offset):
     """Long-poll for owner commands. -> (new_offset, [command text])."""
     updates = _call("getUpdates", wait=40, offset=offset, timeout=30)
