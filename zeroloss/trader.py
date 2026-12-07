@@ -12,6 +12,14 @@ from zeroloss.rules import LAGOS, exit_action, position_size, trading_allowed
 FEE = 0.015          # pump.fun ~1% + PumpPortal local API 0.5%, per side
 SLIPPAGE = 0.03      # assumed per side (paper); live orders allow up to LIVE_SLIPPAGE_PCT
 TILT_S = 3600
+# A/B test: every account trades the same VALID SETUP signals.
+# wait: enter 90 s after the signal, only if the price held (>= 97%). smart: time stop + trailing stop.
+VARIANTS = {"paper": {"wait": False, "smart": False, "min_score": 8},   # A: original rules
+            "B": {"wait": True, "smart": False, "min_score": 8},
+            "C": {"wait": True, "smart": True, "min_score": 8},
+            "D": {"wait": True, "smart": True, "min_score": 9}}
+TIME_STOP_S = 1800   # smart exits: no trades for 30 min -> close at the last price
+TRAIL = 0.70         # smart exits: after the 2x half, close the rest 30% below its peak
 COLS = ("id mode mint symbol opened closed entry exit size_sol tokens proceeds_sol pnl_sol fees_sol took_half"
         " reason_in reason_out rule_broken curve_phase narrative_age").split()
 
@@ -38,6 +46,7 @@ class Trader:
         self.live = False  # never persisted: a restart always comes back in paper mode
         self.lock = threading.Lock()  # one order decision at a time: no double sells
         self.open = {r["id"]: r for r in self._rows("closed is null")}
+        self.last_px = {}  # mint -> (time, price) of its last trade
 
     def reload(self):
         """Pick up positions another instance opened (Render briefly runs old + new during a deploy)."""
@@ -128,12 +137,25 @@ class Trader:
         return t
 
     def _on_price(self, mint, price, now):
+        self.last_px[mint] = (now, price)
         for t in [t for t in self.open.values() if t["mint"] == mint]:
             action = exit_action(t["entry"], price, bool(t["took_half"]))
             if action != "HOLD":
                 half = action == "SELL_HALF"
                 self._sell(t, price, now, half, None if half else
                            "stop -35%" if price <= t["entry"] * 0.65 else "exit after 2x")
+            elif t["took_half"] and VARIANTS.get(t["mode"], {}).get("smart"):
+                t["_peak"] = max(t.get("_peak", t["entry"] * 2), price)
+                if price <= t["_peak"] * TRAIL:
+                    self._sell(t, price, now, False, "trailing stop")
+
+    def time_stops(self, now):
+        """Smart-exit accounts: close positions whose token has had no trades for 30 min."""
+        with self.lock:
+            for t in [t for t in self.open.values() if VARIANTS.get(t["mode"], {}).get("smart")]:
+                last_ts, last_price = self.last_px.get(t["mint"], (t["opened"], t["exit"] or t["entry"]))
+                if now - max(last_ts, t["opened"]) > TIME_STOP_S:
+                    self._sell(t, last_price, now, False, "time stop 30m")
 
     def _sell(self, t, price, now, half, reason_out):
         if self.killed() and t["mode"] == "live":

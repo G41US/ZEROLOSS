@@ -240,3 +240,58 @@ def test_no_duplicate_position_across_instances(trader):
     assert other.enter("M", "X", 1e-7, "", "20-70", "none", 1.0, NOON) is None
     other.reload()
     assert other.mints() == {"M"}
+
+
+def test_variants_wait_entry_and_smart_exits(tmp_path, monkeypatch):
+    import asyncio
+    import zeroloss.scanner as s
+    from zeroloss.autopsy import autopsy
+    monkeypatch.setattr(s, "ROOT", tmp_path)
+    monkeypatch.setattr(s, "alert", lambda *_: None)
+    app = s.App()
+    app.trader.alert = lambda *_: None
+
+    def tok(mint):
+        t = s.Token({"mint": mint, "symbol": mint, "traderPublicKey": "D", "bondingCurveKey": "B",
+                     "vTokensInBondingCurve": 8e8, "marketCapSol": 40}, set())
+        return t
+
+    a8 = {**autopsy(CLEAN), "score_0_10": 8}
+    held, spiked = tok("HELD"), tok("SPIKE")
+    asyncio.run(app.on_valid(held, a8, NOON))
+    asyncio.run(app.on_valid(spiked, a8, NOON))
+    modes = lambda m: sorted(p["mode"] for p in app.trader.open.values() if p["mint"] == m)
+    assert modes("HELD") == ["paper"]                      # A enters at once
+    spiked.mcap = 30                                         # dumped 25% within 90 s
+    asyncio.run(app.run_pending(NOON + 60))
+    assert modes("HELD") == ["paper"]                      # B/C wait the full 90 s
+    asyncio.run(app.run_pending(NOON + 95))
+    assert modes("HELD") == ["B", "C", "paper"]            # D needs score 9
+    assert modes("SPIKE") == ["paper"]                     # spike: no wait-entry account bought
+
+    t = app.trader
+    p0 = 40 / 1e9
+    t.on_price("HELD", p0 * 2, NOON + 200)                 # 2x: everyone takes half
+    t.on_price("HELD", p0 * 3, NOON + 300)                 # new peak
+    t.on_price("HELD", p0 * 2.05, NOON + 400)              # 32% off peak: only C trails out
+    assert modes("HELD") == ["B", "paper"]
+    t.time_stops(NOON + 400 + 1801)                        # C/D time stop only; A and B keep rules
+    assert modes("HELD") == ["B", "paper"]
+
+
+def test_time_stop_closes_frozen_smart_positions(trader):
+    t = trader.enter("F", "F", 1e-7, "", "20-70", "none", 1.0, NOON, "C")
+    trader.enter("F", "F", 1e-7, "", "20-70", "none", 1.0, NOON, "paper")
+    trader.time_stops(NOON + 1000)
+    assert {p["mode"] for p in trader.open.values()} == {"C", "paper"}
+    trader.time_stops(NOON + 1801)
+    assert {p["mode"] for p in trader.open.values()} == {"paper"}
+    assert trader.db.run("select reason_out from trades where mode = 'C'")[0][0] == "time stop 30m"
+
+
+def test_compare_accounts():
+    from zeroloss.review import compare
+    out = compare([("paper", 1, -0.008, 0.02), ("C", 1, 0.01, 0.02), ("C", None, None, 0.02), ("copy", None, None, 0.02)])
+    lines = out.splitlines()
+    assert lines[1].startswith("C wait+smart exits: +0.0100 SOL | 1 closed, 100% wins") and "1 open" in lines[1]
+    assert "Copy wallets: no closed trades" in out

@@ -20,7 +20,7 @@ from zeroloss.db import connect
 from zeroloss.rules import LAGOS, SCANNER_RULES, evaluate
 from zeroloss.status import STATE, serve
 from zeroloss.telegram import HELP, alert, poll, set_menu
-from zeroloss.trader import Trader
+from zeroloss.trader import VARIANTS, Trader
 
 FEED = "wss://pumpportal.fun/api/data"
 TICK_S = 15
@@ -141,6 +141,7 @@ class App:
         self.ruggers = load_ruggers()
         self.trader = Trader(self.db, alert)
         self.tracked = {}
+        self.pending = []  # (token, autopsy, signal price, signal time, narrative age) for wait-entry accounts
         self.owner_pinned = bool(os.environ.get("TELEGRAM_CHAT_ID"))
         seed = self.db.get("copy_wallets", os.environ.get("COPY_WALLETS", ""))
         self.copy_wallets = {w.strip() for w in seed.split(",") if w.strip()}
@@ -205,8 +206,26 @@ class App:
         scan_ts, items = narrative.latest(self.db)
         age = narrative.tag(scan_ts, items, tok.symbol, tok.name, now)
         reason = f"{a['score_0_10']}/10; " + "; ".join(a["green_flags"][:3])
-        await asyncio.to_thread(self.trader.enter, tok.mint, tok.symbol, tok.price, reason, a["phase"],
-                                age, narrative.SIZE[age], now)
+        modes = [m for m, v in VARIANTS.items() if not v["wait"] and a["score_0_10"] >= v["min_score"]]
+        if self.trader.live:
+            modes.append("live")
+        for m in modes:
+            await asyncio.to_thread(self.trader.enter, tok.mint, tok.symbol, tok.price, reason, a["phase"],
+                                    age, narrative.SIZE[age], now, m)
+        self.pending.append((tok, a, tok.price, now, age))
+
+    async def run_pending(self, now):
+        """Wait-entry accounts: 90 s after the signal, enter only if the price held."""
+        for item in [p for p in self.pending if now - p[3] >= 90]:
+            self.pending.remove(item)
+            tok, a, p0, _, age = item
+            if tok.price < p0 * 0.97:
+                continue  # it was a spike: skip
+            reason = f"{a['score_0_10']}/10, held {tok.price / p0:.2f}x after 90s"
+            for m, v in VARIANTS.items():
+                if v["wait"] and a["score_0_10"] >= v["min_score"]:
+                    await asyncio.to_thread(self.trader.enter, tok.mint, tok.symbol, tok.price, reason,
+                                            phase(curve_pct(tok.v_tokens)), age, narrative.SIZE[age], now, m)
 
     # ---- loops ----
     async def ticker(self, ws):
@@ -215,6 +234,8 @@ class App:
             now = time.time()
             STATE["tracked"] = len(self.tracked)
             await asyncio.to_thread(self.trader.reload)
+            await asyncio.to_thread(self.trader.time_stops, now)
+            await self.run_pending(now)
             for mint, tok in list(self.tracked.items()):
                 if now - tok.born > TRACK_S or tok.v_tokens <= V0 - REAL0:
                     del self.tracked[mint]
@@ -276,8 +297,8 @@ class App:
             elif not self.owner_pinned or not os.environ.get("BOT_WALLET_KEY"):
                 reply = "Live needs TELEGRAM_CHAT_ID and BOT_WALLET_KEY set in Render first."
             elif (first := self.db.run("select min(opened) from trades where mode = 'paper'")[0][0]) is None \
-                    or time.time() - first < 14 * 86400:
-                reply = "Live stays off until paper trading has run 14 days. Send /review to see the results so far."
+                    or time.time() - first < float(os.environ.get("LIVE_MIN_PAPER_DAYS", "2")) * 86400:
+                reply = "Live stays off until paper trading has run 2 days. Send /review to compare the accounts."
             else:
                 t.live = True
                 bal = await asyncio.to_thread(t.balance)
@@ -301,11 +322,11 @@ class App:
             t.live = False
             reply = "Live off. Paper mode."
         elif word == "/status":
-            bal = await asyncio.to_thread(t.balance)
-            pos = "\n".join(f"- {p['mode']} {p['symbol']} {p['size_sol']:.4f} SOL" for p in t.open.values()) or "- none"
-            cbal = await asyncio.to_thread(t.balance, "copy")
-            reply = (f"Mode: {t.mode}{' (KILLED)' if t.killed() else ''}\nBalance: {bal:.4f} SOL\n"
-                     f"Copy account: {cbal:.4f} SOL ({len(self.copy_wallets)} wallets)\n"
+            pos = "\n".join(f"- {review.NAMES.get(p['mode'], p['mode'])} {p['symbol']} {p['size_sol']:.4f} SOL" for p in t.open.values()) or "- none"
+            accts = "\n".join([f"{review.NAMES[m]}: {await asyncio.to_thread(t.balance, m):.4f} SOL"
+                                for m in (*VARIANTS, "copy")])
+            reply = (f"Mode: {t.mode}{' (KILLED)' if t.killed() else ''}\n{accts}\n"
+                     f"Copying {len(self.copy_wallets)} wallets\n"
                      f"Tracking {len(self.tracked)} launches\nOpen positions:\n{pos}")
         elif word == "/narratives":
             try:
@@ -313,13 +334,13 @@ class App:
             except Exception as e:
                 reply = f"Narrative scan failed: {e}"
         elif word == "/review":
-            reports = []
-            for mode in (t.mode, "copy"):
+            reply = review.compare(self.db.run("select mode, closed, pnl_sol, size_sol from trades"))
+            best = self.db.run("select mode from trades where closed is not null group by mode order by sum(pnl_sol) desc limit 1")
+            if best:
                 week = [dict(zip(("opened", "size_sol", "pnl_sol", "curve_phase", "narrative_age", "rule_broken", "symbol"), r))
                         for r in self.db.run("select opened, size_sol, pnl_sol, curve_phase, narrative_age, rule_broken, symbol"
-                                             " from trades where closed > ? and mode = ?", (time.time() - 7 * 86400, mode))]
-                reports.append(await asyncio.to_thread(review.report, week, mode))
-            reply = "\n\n".join(reports)
+                                             " from trades where closed > ? and mode = ?", (time.time() - 7 * 86400, best[0][0]))]
+                reply += "\n\nBEST: " + await asyncio.to_thread(review.report, week, review.NAMES.get(best[0][0], best[0][0]))
         else:
             reply = HELP
         await asyncio.to_thread(alert, reply)

@@ -54,3 +54,26 @@ def report(trades, mode):
         return head + "\n\n" + llm.ask(PROMPT + json.dumps(s), max_tokens=800)
     except Exception as e:
         return head + f"\n(Claude call failed: {e})\n" + json.dumps(s, indent=1)
+
+
+NAMES = {"paper": "A original", "B": "B wait 90s", "C": "C wait+smart exits", "D": "D C+score 9", "copy": "Copy wallets",
+         "live": "LIVE"}
+
+
+def compare(rows):
+    """rows: (mode, closed, pnl_sol, size_sol) for every trade -> one line per account, best first."""
+    acc = {}
+    for mode, closed, pnl, size in rows:
+        a = acc.setdefault(mode, {"n": 0, "open": 0, "wins": 0, "pnl": 0.0, "R": 0.0})
+        if closed is None:
+            a["open"] += 1
+            continue
+        a["n"] += 1
+        a["wins"] += pnl > 0
+        a["pnl"] += pnl
+        a["R"] += pnl / (size * RISK)
+    lines = [f"{NAMES.get(m, m)}: {a['pnl']:+.4f} SOL | {a['n']} closed, "
+             f"{a['wins'] / a['n']:.0%} wins, avg {a['R'] / a['n']:+.2f}R | {a['open']} open"
+             if a["n"] else f"{NAMES.get(m, m)}: no closed trades | {a['open']} open"
+             for m, a in sorted(acc.items(), key=lambda kv: -kv[1]["pnl"])]
+    return "ACCOUNTS (realized, fees incl.)\n" + ("\n".join(lines) or "no trades yet")

@@ -18,7 +18,10 @@ Solana / pump.fun bot. Modes: research → paper → live (live needs owner auth
 | 9 | Tilt guard: 60 min pause after a loss | `trader.py` |
 | 10 | Live execution: PumpPortal local API, signed here, kill switch | `trader.py` |
 
-Live is OFF on every start. `/live CONFIRM` turns it on only after 14 days of paper trading,
+A/B test: accounts A (original), B (90 s wait), C (wait + time/trailing stop), D (C + score 9+)
+and Copy all paper-trade the same signals with 1 SOL each. `/review` ranks them.
+
+Live is OFF on every start. `/live CONFIRM` turns it on only after `LIVE_MIN_PAPER_DAYS` (default 2) of paper trading,
 with `TELEGRAM_CHAT_ID` and `BOT_WALLET_KEY` set. `/kill` halts all trading.
 
 ## Run (Termux or any Linux)
