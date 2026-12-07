@@ -232,3 +232,11 @@ def test_copy_mode_mirrors_wallet(tmp_path, monkeypatch):
     assert not app.trader.open
     row = app.trader.db.run("select mode, reason_out, pnl_sol from trades")[0]
     assert row[0] == "copy" and row[1].endswith("sold") and row[2] > 0
+
+
+def test_no_duplicate_position_across_instances(trader):
+    other = Trader(trader.db, print)  # second instance during a deploy overlap
+    assert trader.enter("M", "X", 1e-7, "", "20-70", "none", 1.0, NOON)
+    assert other.enter("M", "X", 1e-7, "", "20-70", "none", 1.0, NOON) is None
+    other.reload()
+    assert other.mints() == {"M"}

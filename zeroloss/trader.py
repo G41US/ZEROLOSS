@@ -39,6 +39,12 @@ class Trader:
         self.lock = threading.Lock()  # one order decision at a time: no double sells
         self.open = {r["id"]: r for r in self._rows("closed is null")}
 
+    def reload(self):
+        """Pick up positions another instance opened (Render briefly runs old + new during a deploy)."""
+        with self.lock:
+            for r in self._rows("closed is null"):
+                self.open.setdefault(r["id"], r)
+
     def _rows(self, where, args=()):
         return [dict(zip(COLS, r)) for r in self.db.run(f"select {', '.join(COLS)} from trades where {where}", args)]
 
@@ -96,7 +102,8 @@ class Trader:
     def _enter(self, mint, symbol, price, reason, phase, narrative_age, size_mult, now, mode=None):
         mode = mode or self.mode
         ok, why = self.can_enter(now, mode)
-        if not ok or size_mult <= 0 or any(t["mint"] == mint and t["mode"] == mode for t in self.open.values()):
+        if not ok or size_mult <= 0 or any(t["mint"] == mint and t["mode"] == mode for t in self.open.values()) \
+                or self._rows("mint = ? and mode = ? and closed is null", (mint, mode)):
             return None
         n_open = sum(t["mode"] == mode for t in self.open.values())
         size = position_size(self.balance(mode), n_open, mode == "live") * size_mult

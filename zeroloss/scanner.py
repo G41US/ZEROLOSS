@@ -214,6 +214,7 @@ class App:
             await asyncio.sleep(TICK_S)
             now = time.time()
             STATE["tracked"] = len(self.tracked)
+            await asyncio.to_thread(self.trader.reload)
             for mint, tok in list(self.tracked.items()):
                 if now - tok.born > TRACK_S or tok.v_tokens <= V0 - REAL0:
                     del self.tracked[mint]
