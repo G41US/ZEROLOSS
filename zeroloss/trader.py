@@ -9,8 +9,10 @@ from datetime import datetime
 from zeroloss.chain import SUPPLY, rpc
 from zeroloss.rules import LAGOS, exit_action, position_size, trading_allowed
 
-FEE = 0.015          # pump.fun ~1% + PumpPortal local API 0.5%, per side
-SLIPPAGE = 0.03      # assumed per side (paper); live orders allow up to LIVE_SLIPPAGE_PCT
+FEE = 0.015          # bonding curve: pump.fun ~1% + PumpPortal local API 0.5%, per side
+SLIPPAGE = 0.03      # bonding curve: assumed per side (paper); live orders allow up to LIVE_SLIPPAGE_PCT
+GRAD_FEE, GRAD_SLIPPAGE = 0.0075, 0.005  # PumpSwap (graduated): ~0.25% pool fee + 0.5% API; deep pool, small size
+PRIO = float(os.environ.get("PRIORITY_FEE_SOL", "0.0003"))  # network + priority fee, per order
 TILT_S = 3600
 # A/B test: every account trades the same VALID SETUP signals.
 # wait: enter 90 s after the signal, only if the price held (>= 97%). smart: time stop + trailing stop.
@@ -30,14 +32,20 @@ def tilt_until(closed):
     return max(losses) + TILT_S if losses else 0
 
 
-def fill(size_sol, price):
-    """Paper buy: tokens received for size_sol at market price, after fee and slippage."""
-    return size_sol * (1 - FEE) / (price * (1 + SLIPPAGE))
+def _costs(grad):
+    return (GRAD_FEE, GRAD_SLIPPAGE) if grad else (FEE, SLIPPAGE)
 
 
-def proceeds(tokens, price):
-    """Paper sell: SOL received, after fee and slippage."""
-    return tokens * price * (1 - SLIPPAGE) * (1 - FEE)
+def fill(size_sol, price, grad=False):
+    """Paper buy: tokens received for size_sol at market price, after network fee, fee and slippage."""
+    fee, slip = _costs(grad)
+    return max(0.0, size_sol - PRIO) * (1 - fee) / (price * (1 + slip))
+
+
+def proceeds(tokens, price, grad=False):
+    """Paper sell: SOL received, after fee, slippage and network fee."""
+    fee, slip = _costs(grad)
+    return tokens * price * (1 - slip) * (1 - fee) - PRIO
 
 
 class Trader:
@@ -126,9 +134,9 @@ class Trader:
                 return None
         t = dict(zip(COLS, [None] * len(COLS)))
         t.update(id=uuid.uuid4().hex, mode=mode, mint=mint, symbol=symbol, opened=now, entry=price,
-                 size_sol=size, tokens=fill(size, price), proceeds_sol=0.0, took_half=0, reason_in=reason,
+                 size_sol=size, tokens=fill(size, price, phase == "GRAD"), proceeds_sol=0.0, took_half=0, reason_in=reason,
                  rule_broken=0, curve_phase=phase, narrative_age=narrative_age,
-                 fees_sol=size * FEE)
+                 fees_sol=size * _costs(phase == "GRAD")[0] + PRIO)
         self.open[t["id"]] = t
         self._save(t)
         exits = ("wallet sells, " if mode == "copy" else "") + "50% off at 2x, stop at -35%"
@@ -169,9 +177,10 @@ class Trader:
                     self.alert(f"LIVE SELL FAILED {t['symbol']}: {e} (retrying on next price)")
                     t["_failed"] = now
                 return
-        got = proceeds(sold, price)
+        grad = t["curve_phase"] == "GRAD"
+        got = proceeds(sold, price, grad)
         t.update(tokens=t["tokens"] - sold, proceeds_sol=t["proceeds_sol"] + got, exit=price,
-                 fees_sol=t["fees_sol"] + sold * price * FEE, took_half=1 if half else t["took_half"])
+                 fees_sol=t["fees_sol"] + sold * price * _costs(grad)[0] + PRIO, took_half=1 if half else t["took_half"])
         if not half:
             t.update(closed=now, pnl_sol=t["proceeds_sol"] - t["size_sol"], reason_out=reason_out)
             del self.open[t["id"]]
@@ -207,7 +216,7 @@ class Trader:
         body = json.dumps({"publicKey": str(kp.pubkey()), "action": action, "mint": mint, "amount": amount,
                            "denominatedInSol": "true" if in_sol else "false",
                            "slippage": int(os.environ.get("LIVE_SLIPPAGE_PCT", "15")),
-                           "priorityFee": float(os.environ.get("PRIORITY_FEE_SOL", "0.0005")), "pool": "auto"}).encode()
+                           "priorityFee": PRIO, "pool": "auto"}).encode()
         req = urllib.request.Request("https://pumpportal.fun/api/trade-local", body, {"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=10) as r:
             tx = VersionedTransaction.from_bytes(r.read())

@@ -80,7 +80,10 @@ NOON = 1796641200  # 2026-12-07 12:00 Lagos (daytime)
 
 
 def test_paper_fees_cost_money():
-    assert proceeds(fill(1.0, 1e-7), 1e-7) == pytest.approx((1 - 0.015) ** 2 * (1 - 0.03) / 1.03)
+    from zeroloss.trader import PRIO
+    assert proceeds(fill(1.0, 1e-7), 1e-7) == pytest.approx((1 - PRIO) * (1 - 0.015) ** 2 * (1 - 0.03) / 1.03 - PRIO)
+    # PumpSwap is far cheaper than the curve: a flat round trip loses ~2.5% less on 1 SOL
+    assert proceeds(fill(1.0, 1e-7, True), 1e-7, True) > proceeds(fill(1.0, 1e-7), 1e-7) + 0.05
 
 
 def test_paper_trade_lifecycle(trader):

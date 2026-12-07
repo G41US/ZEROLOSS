@@ -89,18 +89,18 @@ def render(db):
     last_px = t.last_px if t else {}
     start = float(os.environ.get("PAPER_START_SOL", "1.0"))
     trades = db.run("select mode, symbol, mint, opened, closed, entry, exit, size_sol, tokens, proceeds_sol, pnl_sol,"
-                    " took_half, reason_out from trades order by opened")
+                    " took_half, reason_out, curve_phase from trades order by opened")
 
     # ---- accounts ----
     acc = {}
     for mode, *_ in ACCOUNTS:
         acc[mode] = {"real": 0.0, "unreal": 0.0, "n": 0, "wins": 0, "open": 0, "curve": [0.0]}
     open_rows, closed_rows = [], []
-    for mode, sym, mint, opened, closed, entry, ex, size, tokens, got, pnl, half, why in trades:
+    for mode, sym, mint, opened, closed, entry, ex, size, tokens, got, pnl, half, why, ph in trades:
         a = acc.setdefault(mode, {"real": 0.0, "unreal": 0.0, "n": 0, "wins": 0, "open": 0, "curve": [0.0]})
         if closed is None:
             price = last_px.get(mint, (0, ex or entry))[1]
-            value = (got or 0) + proceeds(tokens or 0, price) - size
+            value = (got or 0) + proceeds(tokens or 0, price, ph == "GRAD") - size
             a["open"] += 1
             a["unreal"] += value
             open_rows.append((mode, sym, mint, opened, price / entry if entry else 0, value, half))
