@@ -1,28 +1,32 @@
-"""ZEROLOSS engine 1: read-only pump.fun scanner.
+"""ZEROLOSS main loop: scanner -> autopsy -> alerts -> paper/live trader.
 
-New mints + trades: PumpPortal websocket (public, free). Holders: Helius RPC.
-Every 15 s each tracked token runs the rule engine; every change in result is
-logged to SQLite with the reason. No wallet, no signing, no trades.
+New mints + trades: PumpPortal websocket. Holders/funders: Helius RPC.
+Every 15 s each tracked launch runs the rule engine; survivors get a full autopsy.
 
 Run:     python -m zeroloss.scanner
 Export:  python -m zeroloss.scanner --export tokens.csv
 """
-import asyncio, csv, json, os, sqlite3, sys, time, urllib.request
+import asyncio, csv, json, os, sys, time, urllib.request
+from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
 
 import websockets
 
-from zeroloss.rules import SCANNER_RULES, evaluate
+from zeroloss import chain, narrative, review
+from zeroloss.autopsy import autopsy, report_text
+from zeroloss.chain import SUPPLY
+from zeroloss.db import connect
+from zeroloss.rules import LAGOS, SCANNER_RULES, evaluate
 from zeroloss.status import STATE, serve
-from zeroloss.telegram import alert
+from zeroloss.telegram import HELP, alert, poll
+from zeroloss.trader import Trader
 
 FEED = "wss://pumpportal.fun/api/data"
 TICK_S = 15
 TRACK_S = 60 * 60        # watch each launch for its first hour
-SUPPLY = 1_000_000_000   # pump.fun fixed supply
 V0, REAL0 = 1_073_000_000, 793_100_000  # initial virtual / real curve tokens
 ROOT = Path(__file__).resolve().parent.parent
-DB = ROOT / "zeroloss.db"
 
 
 def load_env():
@@ -45,148 +49,273 @@ def curve_pct(v_tokens):
     return max(0.0, min(100.0, (V0 - v_tokens) / REAL0 * 100))
 
 
-def rpc(method, params):
-    key = os.environ.get("HELIUS_API_KEY")
-    if not key:
-        raise RuntimeError("HELIUS_API_KEY missing from .env")
-    req = urllib.request.Request(
-        f"https://mainnet.helius-rpc.com/?api-key={key}",
-        json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode(),
-        {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=10) as r:
-        body = json.load(r)
-    if "error" in body:
-        raise RuntimeError(body["error"])
-    return body["result"]["value"]
-
-
-def top10_pct(mint, bonding_curve):
-    """% of supply held by the 10 largest holders, excluding the bonding curve."""
-    largest = rpc("getTokenLargestAccounts", [mint])
-    owners = rpc("getMultipleAccounts", [[a["address"] for a in largest], {"encoding": "jsonParsed"}])
-    held = [a["uiAmount"] or 0 for a, o in zip(largest, owners)
-            if o and o["data"]["parsed"]["info"]["owner"] != bonding_curve]
-    return sum(sorted(held, reverse=True)[:10]) / SUPPLY * 100
+def socials(uri):
+    """twitter / telegram / website links from the token's metadata JSON."""
+    try:
+        with urllib.request.urlopen(uri, timeout=5) as r:
+            meta = json.load(r)
+        return [k for k in ("twitter", "telegram", "website") if meta.get(k)]
+    except Exception:
+        return []
 
 
 class Token:
     def __init__(self, m, ruggers):
-        self.mint, self.symbol = m["mint"], m.get("symbol", "")
-        self.creator, self.curve = m["traderPublicKey"], m["bondingCurveKey"]
-        self.born = time.time()
+        self.mint, self.symbol, self.name = m["mint"], m.get("symbol", ""), m.get("name", "")
+        self.creator, self.curve, self.uri = m["traderPublicKey"], m["bondingCurveKey"], m.get("uri")
+        self.born = self.last_trade = time.time()
         self.v_tokens = m["vTokensInBondingCurve"]
         self.dev_balance = m.get("initialBuy") or 0
         self.dev_sold_10m = False
         self.early_buyers = set()
+        self.buyers = []                      # first buyers in order (for the shared-funder check)
+        self.wallets = {}                     # wallet -> {"first": ts, "tokens": n, "sol": n, "sold": bool}
+        self.volume = defaultdict(float)      # wallet -> SOL traded
+        self.buys = self.sells = 0
         self.mcap = self.ath = m.get("marketCapSol") or 0
         self.rugger = self.creator in ruggers
+        self.socials = None
         self.last_log = None
+        self.alerted = False
+
+    @property
+    def price(self):
+        return self.mcap / SUPPLY  # SOL per token
 
     def on_trade(self, t):
-        now = time.time()
+        now = self.last_trade = time.time()
         self.v_tokens = t["vTokensInBondingCurve"]
         self.mcap = t.get("marketCapSol") or self.mcap
         self.ath = max(self.ath, self.mcap)
-        who = t["traderPublicKey"]
+        who, buy = t["traderPublicKey"], t["txType"] == "buy"
+        sol, tokens = t.get("solAmount") or 0, t.get("tokenAmount") or 0
+        self.volume[who] += sol
+        self.buys += buy
+        self.sells += not buy
+        w = self.wallets.setdefault(who, {"first": now, "tokens": 0.0, "sol": 0.0, "sold": False})
+        if buy:
+            w["tokens"] += tokens
+            w["sol"] += sol
+        else:
+            w["sold"] = True
         if who == self.creator:
             self.dev_balance = t.get("newTokenBalance", self.dev_balance)
-            if t["txType"] == "sell" and now - self.born < 600:
+            if not buy and now - self.born < 600:
                 self.dev_sold_10m = True
-        # shortcut: "block 0" = buys seen within 1.5 s of the create message (feed has no slot);
-        # upgrade to slot-exact via Helius getSignaturesForAddress in the Autopsy engine.
-        elif t["txType"] == "buy" and now - self.born < 1.5:
+            return
+        if buy and who not in self.buyers and len(self.buyers) < 12:
+            self.buyers.append(who)
+        # shortcut: "block 0" = buys seen within 1.5 s of the create message (feed has no slot number)
+        if buy and now - self.born < 1.5:
             self.early_buyers.add(who)
 
-    def snapshot(self, top10=None):
-        now = time.time()
+    def snapshot(self):
+        total = sum(self.volume.values())
+        top4 = sum(sorted(self.volume.values(), reverse=True)[:4])
         return {
-            "top10_pct": top10,
+            "top10_pct": None,
             "dev_pct": self.dev_balance / SUPPLY * 100,
             "dev_sold_10m": self.dev_sold_10m,
-            "age_h": (now - self.born) / 3600,
+            "age_h": (time.time() - self.born) / 3600,
             "new_ath": self.mcap >= self.ath,
             "block0_buyers": len(self.early_buyers),
             "known_rugger": self.rugger,
             "curve_pct": curve_pct(self.v_tokens),
+            "top4_volume_share": top4 / total if total else None,
+            "buy_sell_ratio": self.buys / self.sells if self.sells else float(self.buys),
         }
 
 
-def db():
-    con = sqlite3.connect(DB)
-    con.execute("create table if not exists tokens (ts real, mint text, symbol text,"
-                " curve_pct real, top10_pct real, dev_pct real, passed int, reasons text)")
-    return con
+class App:
+    def __init__(self):
+        self.db = connect(str(ROOT / "zeroloss.db"))
+        self.ruggers = load_ruggers()
+        self.trader = Trader(self.db, alert)
+        self.tracked = {}
+        self.owner_pinned = bool(os.environ.get("TELEGRAM_CHAT_ID"))
+        STATE["trader"] = self.trader
 
+    # ---- per-token pipeline ----
+    async def check(self, tok):
+        now = time.time()
+        snap = tok.snapshot()
+        snap["data_age_s"] = now - (STATE["last_msg"] or 0)  # stale = the feed went quiet, not the token
+        passed, result = evaluate(snap, [r for r in SCANNER_RULES if r != "top10"])
+        a = None
+        if passed:  # only spend Helius calls on tokens that survive the free checks
+            try:
+                a = await asyncio.to_thread(self.deep_check, tok, snap)
+                passed = a["verdict"] != "SKIP"
+            except Exception as e:
+                print(f"helius error {tok.mint}: {e}", file=sys.stderr)
+                snap["top10_pct"] = None
+                passed, result = evaluate(snap, SCANNER_RULES)  # no data -> top10 fails -> SKIP
+        if a:
+            reasons = "; ".join(a["red_flags"]) or "no red flags"
+            key = (a["verdict"], tuple(sorted(k for k, v in a["rule_check"].items() if v == "fail")))
+        else:
+            reasons = "; ".join(f"{k}: {why}" for k, (ok, why) in result.items() if not ok)
+            key = (False, tuple(k for k, (ok, _) in result.items() if not ok))
+        if key != tok.last_log:
+            tok.last_log = key
+            self.db.run("insert into tokens values (?,?,?,?,?,?,?,?)",
+                        (now, tok.mint, tok.symbol, snap["curve_pct"], snap.get("top10_pct"), snap["dev_pct"],
+                         int(bool(a) and a["verdict"] == "VALID_SETUP"),
+                         (f"{a['verdict']} {a['score_0_10']}/10: " if a else "") + reasons))
+        if a and a["verdict"] == "VALID_SETUP":
+            await self.on_valid(tok, a, now)
 
-async def check(tok, con):
-    snap = tok.snapshot()
-    # stale = the feed itself went quiet (source failure), not a token with no trades
-    snap["data_age_s"] = time.time() - (STATE["last_msg"] or 0)
-    cheap = [r for r in SCANNER_RULES if r != "top10"]
-    passed, result = evaluate(snap, cheap)
-    if passed:  # only spend Helius calls on tokens that survive the free checks
-        try:
-            snap["top10_pct"] = await asyncio.to_thread(top10_pct, tok.mint, tok.curve)
-        except Exception as e:
-            print(f"helius error {tok.mint}: {e}", file=sys.stderr)
-        passed, result = evaluate(snap, SCANNER_RULES)
-    fails = [f"{k}: {why}" for k, (ok, why) in result.items() if not ok]
-    key = (passed, tuple(k for k, (ok, _) in result.items() if not ok))
-    if key == tok.last_log:
-        return
-    tok.last_log = key
-    con.execute("insert into tokens values (?,?,?,?,?,?,?,?)",
-                (time.time(), tok.mint, tok.symbol, snap["curve_pct"], snap["top10_pct"],
-                 snap["dev_pct"], int(passed), "; ".join(fails) or "all scanner rules pass"))
-    con.commit()
-    if passed:
-        msg = (f"VALID SETUP (scanner) {tok.symbol}\nCA: {tok.mint}\nmcap {tok.mcap:.1f} SOL · "
-               f"curve {snap['curve_pct']:.0f}% · top10 {snap['top10_pct']:.1f}% · dev {snap['dev_pct']:.1f}%\n"
-               f"https://pump.fun/coin/{tok.mint}")
-        print(msg)
-        await asyncio.to_thread(alert, msg)
+    def deep_check(self, tok, snap):
+        hs = chain.holders(tok.mint, tok.curve)
+        snap["top10_pct"] = chain.top10_pct(hs)
+        if not evaluate(snap, SCANNER_RULES)[0]:
+            return autopsy(snap)
+        early = list(tok.early_buyers) + [b for b in tok.buyers if b not in tok.early_buyers][:10]
+        snap["max_shared_funder"], _ = chain.max_shared_funder(early)
+        dev_funder = chain.funder(tok.creator)
+        snap["known_rugger"] = tok.rugger or dev_funder in self.ruggers
+        past = [r[0] for r in self.db.run("select died from launches where creator = ? and mint != ?",
+                                          (tok.creator, tok.mint))]
+        snap["deployer_seen"] = bool(past)
+        snap["deployer_dead_ratio"] = sum(past) / len(past) if past else 0.0  # no history: flagged, not failed
+        if tok.socials is None:
+            tok.socials = socials(tok.uri) if tok.uri else []
+        snap["socials"] = tok.socials
+        big = [(w, n / SUPPLY * 100) for w, n in hs if n / SUPPLY > 0.02]
+        snap["big_holders"] = [(w, pct, tok.wallets.get(w, {}).get("sold", False), w in self.ruggers) for w, pct in big]
+        snap["top5_tokens"] = sum(n for _, n in hs[:5])
+        return autopsy(snap)
 
+    async def on_valid(self, tok, a, now):
+        if tok.alerted:  # one alert and one entry attempt per launch
+            return
+        tok.alerted = True
+        await asyncio.to_thread(alert, report_text(tok.symbol, tok.mint, a))
+        scan_ts, items = narrative.latest(self.db)
+        age = narrative.tag(scan_ts, items, tok.symbol, tok.name, now)
+        reason = f"{a['score_0_10']}/10; " + "; ".join(a["green_flags"][:3])
+        await asyncio.to_thread(self.trader.enter, tok.mint, tok.symbol, tok.price, reason, a["phase"],
+                                age, narrative.SIZE[age], now)
 
-async def ticker(tracked, ws, con):
-    while True:
-        await asyncio.sleep(TICK_S)
-        for mint, tok in list(tracked.items()):
-            STATE["tracked"] = len(tracked)
-            if time.time() - tok.born > TRACK_S or tok.v_tokens <= V0 - REAL0:
-                del tracked[mint]
-                await ws.send(json.dumps({"method": "unsubscribeTokenTrade", "keys": [mint]}))
+    # ---- loops ----
+    async def ticker(self, ws):
+        while True:
+            await asyncio.sleep(TICK_S)
+            now = time.time()
+            STATE["tracked"] = len(self.tracked)
+            for mint, tok in list(self.tracked.items()):
+                if now - tok.born > TRACK_S or tok.v_tokens <= V0 - REAL0:
+                    del self.tracked[mint]
+                    # shortcut: "died" = under 10% curve or no trades for 30 min at the 1 h mark (not a 2 h watch)
+                    died = int(curve_pct(tok.v_tokens) < 10 or now - tok.last_trade > 1800)
+                    self.db.run("insert into launches values (?,?,?,?) on conflict (mint) do nothing",
+                                (mint, tok.creator, tok.born, died))
+                    if mint not in self.trader.mints():
+                        await ws.send(json.dumps({"method": "unsubscribeTokenTrade", "keys": [mint]}))
+                else:
+                    await self.check(tok)
+            await self.schedule(now)
+
+    async def schedule(self, now):
+        local = datetime.fromtimestamp(now, LAGOS)
+        today = local.strftime("%Y-%m-%d")
+        if self.db.get("prune_day") != today:  # keep the free 500 MB database small
+            self.db.set("prune_day", today)
+            self.db.run("delete from tokens where ts < ?", (now - 3 * 86400,))
+        if local.hour >= 8 and self.db.get("narrative_day") != today and os.environ.get("ANTHROPIC_API_KEY"):
+            self.db.set("narrative_day", today)
+            await self.cmd("/narratives")
+        if local.weekday() == 6 and local.hour >= 20 and self.db.get("review_day") != today:
+            self.db.set("review_day", today)
+            await self.cmd("/review")
+
+    async def commands(self):
+        if not os.environ.get("TELEGRAM_BOT_TOKEN"):
+            return
+        offset = None
+        while True:
+            try:
+                offset, cmds = await asyncio.to_thread(poll, offset)
+                for c in cmds:
+                    await self.cmd(c.strip())
+            except Exception as e:
+                print(f"telegram poll error: {e}", file=sys.stderr)
+                await asyncio.sleep(10)
+
+    async def cmd(self, text):
+        t, word = self.trader, text.split()[0].lower() if text else ""
+        if word == "/kill":
+            self.db.set("kill", "1")
+            reply = "KILL SWITCH ON. All trading halted. /resume to lift it."
+        elif word == "/resume":
+            self.db.set("kill", "0")
+            reply = "Kill switch off."
+        elif word == "/live":
+            if text.split()[1:2] != ["CONFIRM"]:
+                reply = "Send exactly: /live CONFIRM"
+            elif not self.owner_pinned or not os.environ.get("BOT_WALLET_KEY"):
+                reply = "Live needs TELEGRAM_CHAT_ID and BOT_WALLET_KEY set in Render first."
+            elif (first := self.db.run("select min(opened) from trades where mode = 'paper'")[0][0]) is None \
+                    or time.time() - first < 14 * 86400:
+                reply = "Live stays off until paper trading has run 14 days. Send /review to see the results so far."
             else:
-                await check(tok, con)
+                t.live = True
+                bal = await asyncio.to_thread(t.balance)
+                reply = f"LIVE ON. Wallet {t._keypair_pub()}, usable {bal:.4f} SOL. /paper to stop."
+        elif word == "/paper":
+            t.live = False
+            reply = "Live off. Paper mode."
+        elif word == "/status":
+            bal = await asyncio.to_thread(t.balance)
+            pos = "\n".join(f"- {p['mode']} {p['symbol']} {p['size_sol']:.4f} SOL" for p in t.open.values()) or "- none"
+            reply = (f"Mode: {t.mode}{' (KILLED)' if t.killed() else ''}\nBalance: {bal:.4f} SOL\n"
+                     f"Tracking {len(self.tracked)} launches\nOpen positions:\n{pos}")
+        elif word == "/narratives":
+            try:
+                reply = "NARRATIVES\n" + narrative.text(await asyncio.to_thread(narrative.refresh, self.db))
+            except Exception as e:
+                reply = f"Narrative scan failed: {e}"
+        elif word == "/review":
+            week = [dict(zip(("opened", "size_sol", "pnl_sol", "curve_phase", "narrative_age", "rule_broken", "symbol"), r))
+                    for r in self.db.run("select opened, size_sol, pnl_sol, curve_phase, narrative_age, rule_broken, symbol"
+                                         " from trades where closed > ? and mode = ?", (time.time() - 7 * 86400, t.mode))]
+            reply = await asyncio.to_thread(review.report, week, t.mode)
+        else:
+            reply = HELP
+        await asyncio.to_thread(alert, reply)
 
-
-async def run():
-    load_env()
-    ruggers, con, tracked = load_ruggers(), db(), {}
-    serve(DB, int(os.environ.get("PORT", 7860)))
-    async for ws in websockets.connect(FEED):  # reconnects automatically
-        tick = None
-        try:
-            await ws.send(json.dumps({"method": "subscribeNewToken"}))
-            if tracked:
-                await ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": list(tracked)}))
-            tick = asyncio.create_task(ticker(tracked, ws, con))
-            async for raw in ws:
-                m = json.loads(raw)
-                STATE["last_msg"] = time.time()
-                if m.get("txType") == "create":
-                    tracked[m["mint"]] = Token(m, ruggers)
-                    await ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": [m["mint"]]}))
-                elif m.get("mint") in tracked and m.get("txType") in ("buy", "sell"):
-                    tracked[m["mint"]].on_trade(m)
-        except websockets.ConnectionClosed:
-            continue
-        finally:
-            if tick:
-                tick.cancel()
+    async def run(self):
+        serve(self.db, int(os.environ.get("PORT", 7860)))
+        asyncio.create_task(self.commands())
+        async for ws in websockets.connect(FEED):  # reconnects automatically
+            tick = None
+            try:
+                await ws.send(json.dumps({"method": "subscribeNewToken"}))
+                keys = list(set(self.tracked) | self.trader.mints())
+                if keys:
+                    await ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": keys}))
+                tick = asyncio.create_task(self.ticker(ws))
+                async for raw in ws:
+                    m = json.loads(raw)
+                    STATE["last_msg"] = time.time()
+                    mint, kind = m.get("mint"), m.get("txType")
+                    if kind == "create":
+                        self.tracked[mint] = Token(m, self.ruggers)
+                        await ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": [mint]}))
+                    elif kind in ("buy", "sell"):
+                        if mint in self.tracked:
+                            self.tracked[mint].on_trade(m)
+                        if mint in self.trader.mints() and m.get("marketCapSol"):
+                            await asyncio.to_thread(self.trader.on_price, mint, m["marketCapSol"] / SUPPLY, time.time())
+            except websockets.ConnectionClosed:
+                continue
+            finally:
+                if tick:
+                    tick.cancel()
 
 
 def export(path):
-    rows = db().execute("select * from tokens order by ts").fetchall()
+    rows = connect(str(ROOT / "zeroloss.db")).run("select * from tokens order by ts")
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["ts", "mint", "symbol", "curve_pct", "top10_pct", "dev_pct", "passed", "reasons"])
@@ -195,7 +324,8 @@ def export(path):
 
 
 if __name__ == "__main__":
+    load_env()
     if sys.argv[1:2] == ["--export"]:
         export(sys.argv[2] if len(sys.argv) > 2 else "tokens.csv")
     else:
-        asyncio.run(run())
+        asyncio.run(App().run())

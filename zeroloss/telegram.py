@@ -1,11 +1,20 @@
-"""Engine 5: Telegram alerts. Plain text only (token names are untrusted)."""
+"""Engine 5: Telegram alerts + owner commands. Plain text only (token names are untrusted)."""
 import json, os, sys, urllib.parse, urllib.request
 
+HELP = """Commands:
+/status - mode, balance, open positions
+/kill - halt ALL trading now
+/resume - lift the kill switch
+/live CONFIRM - switch live trading on (needs BOT_WALLET_KEY)
+/paper - switch live trading off
+/narratives - run the narrative scan now
+/review - weekly review now"""
 
-def _call(method, **params):
+
+def _call(method, wait=10, **params):
     token = os.environ["TELEGRAM_BOT_TOKEN"]
     data = urllib.parse.urlencode(params).encode()
-    with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/{method}", data, timeout=10) as r:
+    with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/{method}", data, timeout=wait) as r:
         return json.load(r)["result"]
 
 
@@ -25,6 +34,15 @@ def alert(text):
     if not os.environ.get("TELEGRAM_BOT_TOKEN"):
         return
     try:
-        _call("sendMessage", chat_id=chat_id(), text=text, disable_web_page_preview="true")
+        _call("sendMessage", chat_id=chat_id(), text=text[:4000], disable_web_page_preview="true")
     except Exception as e:
         print(f"telegram error: {e}", file=sys.stderr)
+
+
+def poll(offset):
+    """Long-poll for owner commands. -> (new_offset, [command text])."""
+    updates = _call("getUpdates", wait=40, offset=offset, timeout=30)
+    owner = chat_id()
+    cmds = [u["message"].get("text", "") for u in updates
+            if "message" in u and str(u["message"]["chat"]["id"]) == owner]
+    return (updates[-1]["update_id"] + 1 if updates else offset), cmds

@@ -105,14 +105,10 @@ def test_token_tracks_dev_sell_and_early_buyers():
 
 
 def test_status_page_escapes_token_names(tmp_path):
-    import sqlite3
+    from zeroloss.db import DB
     from zeroloss.status import render
-    db = tmp_path / "t.db"
-    con = sqlite3.connect(db)
-    con.execute("create table tokens (ts real, mint text, symbol text, curve_pct real,"
-                " top10_pct real, dev_pct real, passed int, reasons text)")
-    con.execute("insert into tokens values (0,'M','<script>x</script>',40,NULL,1,0,'curve: <b>')")
-    con.commit()
+    db = DB(path=str(tmp_path / "t.db"))
+    db.run("insert into tokens values (0,'M','<script>x</script>',40,NULL,1,0,'curve: <b>')")
     page = render(db)
     assert "<script>x" not in page and "&lt;script&gt;" in page and "&lt;b&gt;" in page
 

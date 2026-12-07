@@ -4,13 +4,22 @@ Solana / pump.fun bot. Modes: research → paper → live (live needs owner auth
 
 ## Engines
 
-| # | Engine | Status |
-|---|--------|--------|
-| – | Rule engine (`zeroloss/rules.py`) | ✅ rules 1–8, night block, stale-data SKIP, tested |
-| 1 | Scanner (`zeroloss/scanner.py`) | ✅ read-only |
-| 2 | Autopsy (score, flags, shared funder, deployer history) | next |
-| 5 | Telegram alerts + status page (`telegram.py`, `status.py`) | ✅ |
-| 3, 4, 6–10 | Curve phase, narrative, paper, journal, review, tilt, live | todo |
+| # | Engine | File |
+|---|--------|------|
+| – | Rule engine: rules 1–8, night block, stale-data SKIP | `rules.py` |
+| 1 | Scanner (read-only) | `scanner.py` |
+| 2 | Autopsy: score, red/green flags, shared funder, deployer history | `autopsy.py`, `chain.py` |
+| 3 | Curve phases + graduation dump maths | `autopsy.py` |
+| 4 | Narrative clock (08:00 daily, Claude + web search) | `narrative.py` |
+| 5 | Telegram alerts + commands, status page | `telegram.py`, `status.py` |
+| 6 | Paper trading with fees + slippage | `trader.py` |
+| 7 | Journal (`trades` table) | `trader.py`, `db.py` |
+| 8 | Weekly review (Sundays 20:00) | `review.py` |
+| 9 | Tilt guard: 60 min pause after a loss | `trader.py` |
+| 10 | Live execution: PumpPortal local API, signed here, kill switch | `trader.py` |
+
+Live is OFF on every start. `/live CONFIRM` turns it on only after 14 days of paper trading,
+with `TELEGRAM_CHAT_ID` and `BOT_WALLET_KEY` set. `/kill` halts all trading.
 
 ## Run (Termux or any Linux)
 

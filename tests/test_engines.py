@@ -1,0 +1,166 @@
+import time
+
+import pytest
+
+from zeroloss import narrative, review
+from zeroloss.autopsy import autopsy, graduation_drop, phase, report_text
+from zeroloss.db import DB
+from zeroloss.trader import Trader, fill, proceeds, tilt_until
+
+CLEAN = {
+    "top10_pct": 12.0, "dev_pct": 1.5, "dev_sold_10m": False, "age_h": 0.3, "new_ath": True,
+    "block0_buyers": 1, "max_shared_funder": 1, "known_rugger": False, "deployer_dead_ratio": 0.0,
+    "curve_pct": 40.0, "data_age_s": 2, "top4_volume_share": 0.3, "buy_sell_ratio": 2.0,
+    "socials": ["twitter"], "deployer_seen": True,
+}
+
+
+# ---- autopsy / curve phase ----
+def test_clean_token_is_valid_setup():
+    a = autopsy(CLEAN)
+    assert a["verdict"] == "VALID_SETUP" and a["score_0_10"] >= 7 and not a["red_flags"]
+
+
+def test_rule_fail_is_always_skip():
+    a = autopsy({**CLEAN, "top10_pct": 38})
+    assert a["verdict"] == "SKIP" and a["red_flags"][0].endswith("FAIL")
+
+
+def test_soft_flags_downgrade_to_watch():
+    a = autopsy({**CLEAN, "top4_volume_share": 0.8, "socials": [], "deployer_seen": False})
+    assert a["verdict"] == "WATCH" and "fake volume" in a["red_flags"][0]
+
+
+def test_phases():
+    assert [phase(p) for p in (5, 20, 69.9, 70, 100)] == ["0-20", "20-70", "20-70", "70-100", "GRAD"]
+    assert autopsy({**CLEAN, "graduated": True})["verdict"] == "SKIP"
+
+
+def test_graduation_math():
+    assert graduation_drop(0) == 0
+    assert graduation_drop(206_900_000) == pytest.approx(0.75)  # top 5 dump = pool size -> price /4
+
+
+def test_graduation_zone_needs_module_approval():
+    hi = {**CLEAN, "curve_pct": 90, "big_holders": [], "top5_tokens": 20_000_000}
+    assert autopsy(hi)["verdict"] == "VALID_SETUP" and "drop" in autopsy(hi)["math"]
+    assert autopsy({**hi, "top5_tokens": 150_000_000})["verdict"] == "SKIP"
+    assert autopsy({**hi, "big_holders": [("RUG", 3.0, False, True)]})["verdict"] == "SKIP"
+
+
+def test_report_never_says_buy():
+    text = report_text("TEST", "MINT", autopsy(CLEAN)).lower()
+    verdict = [l for l in text.splitlines() if l.startswith("verdict")][0]
+    assert verdict == "verdict: valid setup" and len(text.split()) < 150
+
+
+# ---- narrative ----
+def test_narrative_buckets_and_tag():
+    assert [narrative.bucket(h) for h in (None, 0.2, 1, 5, 13)] == ["none", "0-30m", "30m-3h", "3-12h", "12h+"]
+    items = [{"meme": "penguin walks", "tickers": ["$PENGU"], "started_hours_ago": 1}]
+    now = time.time()
+    assert narrative.tag(now, items, "pengu", "", now) == "30m-3h"
+    assert narrative.tag(now, items, "X", "the penguin coin", now) == "30m-3h"
+    assert narrative.tag(now - 12 * 3600, items, "PENGU", "", now) == "12h+"
+    assert narrative.tag(now, items, "DOG", "dog", now) == "none"
+    assert narrative.SIZE["12h+"] == 0
+
+
+# ---- paper trader / journal / tilt ----
+@pytest.fixture
+def trader(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPER_START_SOL", "1.0")
+    alerts = []
+    t = Trader(DB(path=str(tmp_path / "t.db")), alerts.append)
+    t.alerts = alerts
+    return t
+
+
+NOON = 1796641200  # 2026-12-07 12:00 Lagos (daytime)
+
+
+def test_paper_fees_cost_money():
+    assert proceeds(fill(1.0, 1e-7), 1e-7) == pytest.approx((1 - 0.015) ** 2 * (1 - 0.03) / 1.03)
+
+
+def test_paper_trade_lifecycle(trader):
+    t = trader.enter("M", "TEST", 1e-7, "why", "20-70", "none", 1.0, NOON)
+    assert t and t["size_sol"] == pytest.approx(0.02)  # 2% of 1 SOL
+    assert trader.enter("M", "TEST", 1e-7, "why", "20-70", "none", 1.0, NOON) is None  # no double entry
+    trader.on_price("M", 2e-7, NOON + 60)   # 2x -> half off
+    assert t["took_half"] == 1 and "M" in trader.mints()
+    trader.on_price("M", 0.6e-7, NOON + 120)  # -40% -> stop
+    assert "M" not in trader.mints()
+    row = trader.db.run("select pnl_sol, closed, reason_out from trades")[0]
+    assert row[1] == NOON + 120 and row[2] == "stop -35%"
+    assert row[0] == pytest.approx(proceeds(t["tokens"] if False else fill(0.02, 1e-7) / 2, 2e-7)
+                                   + proceeds(fill(0.02, 1e-7) / 2, 0.6e-7) - 0.02)
+
+
+def test_tilt_guard_after_loss(trader):
+    trader.enter("A", "A", 1e-7, "", "20-70", "none", 1.0, NOON)
+    trader.on_price("A", 0.5e-7, NOON + 10)  # loss
+    assert "TILT GUARD" in trader.alerts[-1]
+    assert trader.enter("B", "B", 1e-7, "", "20-70", "none", 1.0, NOON + 600) is None
+    assert trader.enter("B", "B", 1e-7, "", "20-70", "none", 1.0, NOON + 3700) is not None
+    assert tilt_until([(100, 1.0), (200, -1.0)]) == 3800
+
+
+def test_kill_switch_and_night_block(trader):
+    trader.db.set("kill", "1")
+    assert trader.enter("A", "A", 1e-7, "", "20-70", "none", 1.0, NOON) is None
+    trader.db.set("kill", "0")
+    assert trader.enter("A", "A", 1e-7, "", "20-70", "none", 1.0, NOON - 6 * 3600) is None  # 06:00 Lagos
+    assert trader.enter("A", "A", 1e-7, "", "20-70", "none", 0.0, NOON) is None  # 12h+ narrative = size 0
+
+
+def test_position_cap(trader):
+    for i in range(5):
+        assert trader.enter(f"M{i}", "X", 1e-7, "", "20-70", "none", 1.0, NOON)
+    assert trader.enter("M9", "X", 1e-7, "", "20-70", "none", 1.0, NOON) is None
+
+
+def test_open_positions_survive_restart(trader):
+    trader.enter("M", "TEST", 1e-7, "", "20-70", "none", 1.0, NOON)
+    again = Trader(trader.db, print)
+    assert again.mints() == {"M"} and again.live is False
+
+
+# ---- weekly review ----
+def test_review_stats():
+    trades = [
+        {"opened": NOON, "size_sol": 0.02, "pnl_sol": 0.007, "curve_phase": "20-70", "narrative_age": "none", "rule_broken": 0, "symbol": "A"},
+        {"opened": NOON, "size_sol": 0.02, "pnl_sol": -0.007, "curve_phase": "70-100", "narrative_age": "none", "rule_broken": 0, "symbol": "B"},
+    ]
+    s = review.stats(trades)
+    assert s["by_hour"]["12:00"] == {"n": 2, "win_rate": 0.5, "avg_R": 0.0}
+    assert s["by_curve_phase"]["20-70"]["avg_R"] == 1.0
+    assert s["worst_3"][0]["symbol"] == "B"
+    assert review.report([], "paper").endswith("no closed trades this week.")
+
+
+def test_live_order_signs_locally_and_never_leaks_key(trader, monkeypatch, capsys):
+    import io
+    from solders.hash import Hash
+    from solders.keypair import Keypair
+    from solders.message import MessageV0
+    from solders.system_program import TransferParams, transfer
+    from solders.transaction import VersionedTransaction
+    from zeroloss import trader as tr
+
+    kp = Keypair()
+    monkeypatch.setenv("BOT_WALLET_KEY", str(kp))
+    ix = transfer(TransferParams(from_pubkey=kp.pubkey(), to_pubkey=Keypair().pubkey(), lamports=1))
+    unsigned = VersionedTransaction.from_bytes(bytes(VersionedTransaction(
+        MessageV0.try_compile(kp.pubkey(), [ix], [], Hash.default()), [kp])))
+    sent = {}
+    monkeypatch.setattr(tr.urllib.request, "urlopen", lambda req, timeout: io.BytesIO(bytes(unsigned)))
+    monkeypatch.setattr(tr, "rpc", lambda m, p: sent.setdefault(m, p) and "SIG")
+    assert trader._order("buy", "MINT", 0.01, True) == "SIG"
+    import base64
+    tx = VersionedTransaction.from_bytes(base64.b64decode(sent["sendTransaction"][0]))
+    assert tx.verify_with_results() == [True]
+    trader.db.set("kill", "1")
+    with pytest.raises(RuntimeError):
+        trader._order("sell", "MINT", "100%", False)
+    assert str(kp) not in capsys.readouterr().out + "".join(trader.alerts)
