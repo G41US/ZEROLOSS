@@ -31,7 +31,10 @@ class DB:
 
     def run(self, sql, args=()):
         if self.url:
-            sql = sql.replace("?", "%s")
+            if args:  # with params psycopg reads %: escape literal ones (LIKE 'X%') before adding %s
+                sql = sql.replace("%", "%%").replace("?", "%s")
+            else:
+                args = None  # no params: psycopg sends the SQL untouched
         with self.lock:
             try:
                 cur = self.con.execute(sql, args)
