@@ -164,3 +164,22 @@ def test_live_order_signs_locally_and_never_leaks_key(trader, monkeypatch, capsy
     with pytest.raises(RuntimeError):
         trader._order("sell", "MINT", "100%", False)
     assert str(kp) not in capsys.readouterr().out + "".join(trader.alerts)
+
+
+def test_odd_feed_messages_never_crash(tmp_path, monkeypatch):
+    import asyncio
+    import zeroloss.scanner as s
+    monkeypatch.setattr(s, "ROOT", tmp_path)
+    app = s.App()
+
+    class WS:
+        async def send(self, _):
+            pass
+
+    good = {"txType": "create", "mint": "M", "traderPublicKey": "D", "bondingCurveKey": "B",
+            "vTokensInBondingCurve": 1.07e9, "marketCapSol": 30}
+    for m in [{"txType": "create", "mint": "X", "pool": "bonk"}, good,
+              {"txType": "buy", "mint": "M"}, {"txType": "sell", "mint": "M", "traderPublicKey": "D"},
+              {"message": "Successfully subscribed"}]:
+        asyncio.run(app.on_message(WS(), m))
+    assert set(app.tracked) == {"M"} and app.tracked["M"].sells == 1

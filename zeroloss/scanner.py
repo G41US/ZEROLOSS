@@ -6,7 +6,7 @@ Every 15 s each tracked launch runs the rule engine; survivors get a full autops
 Run:     python -m zeroloss.scanner
 Export:  python -m zeroloss.scanner --export tokens.csv
 """
-import asyncio, csv, json, os, sys, time, urllib.request
+import asyncio, csv, json, os, sys, time, traceback, urllib.request
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -84,10 +84,10 @@ class Token:
 
     def on_trade(self, t):
         now = self.last_trade = time.time()
-        self.v_tokens = t["vTokensInBondingCurve"]
+        self.v_tokens = t.get("vTokensInBondingCurve", self.v_tokens)
         self.mcap = t.get("marketCapSol") or self.mcap
         self.ath = max(self.ath, self.mcap)
-        who, buy = t["traderPublicKey"], t["txType"] == "buy"
+        who, buy = t.get("traderPublicKey"), t["txType"] == "buy"
         sol, tokens = t.get("solAmount") or 0, t.get("tokenAmount") or 0
         self.volume[who] += sol
         self.buys += buy
@@ -213,8 +213,14 @@ class App:
                     if mint not in self.trader.mints():
                         await ws.send(json.dumps({"method": "unsubscribeTokenTrade", "keys": [mint]}))
                 else:
-                    await self.check(tok)
-            await self.schedule(now)
+                    try:
+                        await self.check(tok)
+                    except Exception:
+                        traceback.print_exc()
+            try:
+                await self.schedule(now)
+            except Exception:
+                traceback.print_exc()
 
     async def schedule(self, now):
         local = datetime.fromtimestamp(now, LAGOS)
@@ -284,6 +290,19 @@ class App:
             reply = HELP
         await asyncio.to_thread(alert, reply)
 
+    async def on_message(self, ws, m):
+        mint, kind = m.get("mint"), m.get("txType")
+        if kind == "create":
+            if not all(m.get(k) for k in ("mint", "traderPublicKey", "bondingCurveKey", "vTokensInBondingCurve")):
+                return  # not a pump.fun bonding-curve launch
+            self.tracked[mint] = Token(m, self.ruggers)
+            await ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": [mint]}))
+        elif kind in ("buy", "sell"):
+            if mint in self.tracked:
+                self.tracked[mint].on_trade(m)
+            if mint in self.trader.mints() and m.get("marketCapSol"):
+                await asyncio.to_thread(self.trader.on_price, mint, m["marketCapSol"] / SUPPLY, time.time())
+
     async def run(self):
         serve(self.db, int(os.environ.get("PORT", 7860)))
         asyncio.create_task(self.commands())
@@ -296,17 +315,11 @@ class App:
                     await ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": keys}))
                 tick = asyncio.create_task(self.ticker(ws))
                 async for raw in ws:
-                    m = json.loads(raw)
                     STATE["last_msg"] = time.time()
-                    mint, kind = m.get("mint"), m.get("txType")
-                    if kind == "create":
-                        self.tracked[mint] = Token(m, self.ruggers)
-                        await ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": [mint]}))
-                    elif kind in ("buy", "sell"):
-                        if mint in self.tracked:
-                            self.tracked[mint].on_trade(m)
-                        if mint in self.trader.mints() and m.get("marketCapSol"):
-                            await asyncio.to_thread(self.trader.on_price, mint, m["marketCapSol"] / SUPPLY, time.time())
+                    try:
+                        await self.on_message(ws, json.loads(raw))
+                    except Exception:
+                        traceback.print_exc()
             except websockets.ConnectionClosed:
                 continue
             finally:
