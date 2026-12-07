@@ -334,10 +334,16 @@ class App:
                 reply = "Send: /profile <wallet address> [days, default 7]"
             else:
                 await asyncio.to_thread(alert, f"Profiling {wallet[:6]}... over {days} days. Takes a few minutes.")
-                trades = await asyncio.to_thread(chain.wallet_trades, wallet, time.time() - days * 86400)
-                p = profile.profile(trades, days)
-                self.db.set(f"profile:{wallet}", json.dumps(p))
-                reply = profile.text(wallet, p)
+                note = lambda n, ts: self.db.set("profile_status", f"{wallet[:6]}: {n} swaps so far, back to {ts}")
+                try:
+                    trades = await asyncio.to_thread(chain.wallet_trades, wallet, time.time() - days * 86400, 3000, note)
+                    p = profile.profile(trades, days)
+                    self.db.set(f"profile:{wallet}", json.dumps(p))
+                    self.db.set("profile_status", f"{wallet[:6]}: done")
+                    reply = profile.text(wallet, p)
+                except Exception as e:
+                    self.db.set("profile_status", f"{wallet[:6]}: failed: {e}")
+                    reply = f"Profile failed: {e}"
         elif word == "/copies":
             reply = "Copying (paper):\n" + ("\n".join(sorted(self.copy_wallets)) or "none")
         elif word == "/paper":

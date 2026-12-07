@@ -1,11 +1,23 @@
 """Solana reads via Helius RPC (free plan methods only)."""
-import json, os, urllib.request
+import json, os, time, urllib.request
 from collections import Counter
 
 SUPPLY = 1_000_000_000  # pump.fun fixed supply
 
 
-def rpc(method, params):
+def rpc(method, params, tries=4):
+    """Helius JSON-RPC, retrying rate limits, timeouts and dropped connections."""
+    for i in range(tries):
+        try:
+            return _rpc(method, params)
+        except Exception as e:
+            answered = isinstance(e, RuntimeError) and "429" not in str(e)  # a real RPC error: retrying won't help
+            if answered or i == tries - 1:
+                raise
+            time.sleep(1.5 * (i + 1))
+
+
+def _rpc(method, params):
     key = os.environ.get("HELIUS_API_KEY")
     if not key:
         raise RuntimeError("HELIUS_API_KEY missing")
@@ -101,7 +113,7 @@ def tx_trade(tx, wallet):
             "price": abs(sol) / abs(tokens), "venue": venue}
 
 
-def wallet_trades(wallet, since_ts, max_tx=3000):
+def wallet_trades(wallet, since_ts, max_tx=3000, progress=None):
     """All swaps by a wallet since `since_ts`, oldest first. One getTransaction per signature."""
     out, before = [], None
     while len(out) < max_tx:
@@ -118,5 +130,7 @@ def wallet_trades(wallet, since_ts, max_tx=3000):
                                                                  "maxSupportedTransactionVersion": 1}]), wallet)
             if t:
                 out.append(t)
+                if progress and len(out) % 50 == 0:
+                    progress(len(out), s.get("blockTime"))
         before = sigs[-1]["signature"]
     return sorted(out, key=lambda t: t["ts"] or 0)
