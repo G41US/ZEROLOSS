@@ -13,7 +13,7 @@ from pathlib import Path
 
 import websockets
 
-from zeroloss import chain, narrative, review
+from zeroloss import chain, narrative, pumplogs, review
 from zeroloss.autopsy import autopsy, report_text
 from zeroloss.chain import SUPPLY
 from zeroloss.db import connect
@@ -68,6 +68,8 @@ class Token:
         self.dev_balance = m.get("initialBuy") or 0
         self.dev_sold_10m = False
         self.early_buyers = set()
+        self.first_slot = None
+        self.initial_buy = self.dev_balance
         self.buyers = []                      # first buyers in order (for the shared-funder check)
         self.wallets = {}                     # wallet -> {"first": ts, "tokens": n, "sol": n, "sold": bool}
         self.volume = defaultdict(float)      # wallet -> SOL traded
@@ -98,15 +100,22 @@ class Token:
             w["sol"] += sol
         else:
             w["sold"] = True
+        slot = t.get("slot")
+        if self.first_slot is None and slot is not None:
+            self.first_slot = slot  # the create tx (dev buy) or the first trade after it
         if who == self.creator:
-            self.dev_balance = t.get("newTokenBalance", self.dev_balance)
+            if "newTokenBalance" in t:
+                self.dev_balance = t["newTokenBalance"]
+            elif buy and self.initial_buy and abs(tokens - self.initial_buy) < 1:
+                self.initial_buy = 0  # the create tx's dev buy, already counted from the create message
+            else:
+                self.dev_balance = max(0.0, self.dev_balance + (tokens if buy else -tokens))
             if not buy and now - self.born < 600:
                 self.dev_sold_10m = True
             return
         if buy and who not in self.buyers and len(self.buyers) < 12:
             self.buyers.append(who)
-        # shortcut: "block 0" = buys seen within 1.5 s of the create message (feed has no slot number)
-        if buy and now - self.born < 1.5:
+        if buy and (slot == self.first_slot if slot is not None else now - self.born < 1.5):
             self.early_buyers.add(who)
 
     def snapshot(self):
@@ -139,7 +148,7 @@ class App:
     async def check(self, tok):
         now = time.time()
         snap = tok.snapshot()
-        snap["data_age_s"] = now - (STATE["last_msg"] or 0)  # stale = the feed went quiet, not the token
+        snap["data_age_s"] = now - (STATE.get("last_trade_msg") or 0)  # stale = the trade feed went quiet
         passed, result = evaluate(snap, [r for r in SCANNER_RULES if r != "top10"])
         a = None
         if passed:  # only spend Helius calls on tokens that survive the free checks
@@ -158,7 +167,7 @@ class App:
             key = (False, tuple(k for k, (ok, _) in result.items() if not ok))
         if key != tok.last_log:
             tok.last_log = key
-            self.db.run("insert into tokens values (?,?,?,?,?,?,?,?)",
+            await asyncio.to_thread(self.db.run, "insert into tokens values (?,?,?,?,?,?,?,?)",
                         (now, tok.mint, tok.symbol, snap["curve_pct"], snap.get("top10_pct"), snap["dev_pct"],
                          int(bool(a) and a["verdict"] == "VALID_SETUP"),
                          (f"{a['verdict']} {a['score_0_10']}/10: " if a else "") + reasons))
@@ -208,10 +217,8 @@ class App:
                     del self.tracked[mint]
                     # shortcut: "died" = under 10% curve or no trades for 30 min at the 1 h mark (not a 2 h watch)
                     died = int(curve_pct(tok.v_tokens) < 10 or now - tok.last_trade > 1800)
-                    self.db.run("insert into launches values (?,?,?,?) on conflict (mint) do nothing",
+                    await asyncio.to_thread(self.db.run, "insert into launches values (?,?,?,?) on conflict (mint) do nothing",
                                 (mint, tok.creator, tok.born, died))
-                    if mint not in self.trader.mints():
-                        await ws.send(json.dumps({"method": "unsubscribeTokenTrade", "keys": [mint]}))
                 else:
                     try:
                         await self.check(tok)
@@ -296,23 +303,36 @@ class App:
             if not all(m.get(k) for k in ("mint", "traderPublicKey", "bondingCurveKey", "vTokensInBondingCurve")):
                 return  # not a pump.fun bonding-curve launch
             self.tracked[mint] = Token(m, self.ruggers)
-            await ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": [mint]}))
         elif kind in ("buy", "sell"):
             if mint in self.tracked:
                 self.tracked[mint].on_trade(m)
             if mint in self.trader.mints() and m.get("marketCapSol"):
                 await asyncio.to_thread(self.trader.on_price, mint, m["marketCapSol"] / SUPPLY, time.time())
 
+    async def trade_feed(self):
+        """All pump.fun bonding-curve trades, free, from Helius logsSubscribe."""
+        url = f"wss://mainnet.helius-rpc.com/?api-key={os.environ['HELIUS_API_KEY']}"
+        async for ws in websockets.connect(url, max_size=None, ping_interval=30):
+            try:
+                await ws.send(json.dumps(pumplogs.subscribe_msg()))
+                async for raw in ws:
+                    STATE["last_trade_msg"] = time.time()
+                    try:
+                        for t in pumplogs.trades(json.loads(raw)):
+                            await self.on_message(ws, t)
+                    except Exception:
+                        traceback.print_exc()
+            except websockets.ConnectionClosed:
+                continue
+
     async def run(self):
         serve(self.db, int(os.environ.get("PORT", 7860)))
         asyncio.create_task(self.commands())
+        asyncio.create_task(self.trade_feed())
         async for ws in websockets.connect(FEED):  # reconnects automatically
             tick = None
             try:
                 await ws.send(json.dumps({"method": "subscribeNewToken"}))
-                keys = list(set(self.tracked) | self.trader.mints())
-                if keys:
-                    await ws.send(json.dumps({"method": "subscribeTokenTrade", "keys": keys}))
                 tick = asyncio.create_task(self.ticker(ws))
                 async for raw in ws:
                     STATE["last_msg"] = time.time()

@@ -183,3 +183,29 @@ def test_odd_feed_messages_never_crash(tmp_path, monkeypatch):
               {"message": "Successfully subscribed"}]:
         asyncio.run(app.on_message(WS(), m))
     assert set(app.tracked) == {"M"} and app.tracked["M"].sells == 1
+
+
+def test_trade_event_decode_and_slots():
+    import base64, struct
+    from solders.keypair import Keypair
+    from zeroloss import pumplogs
+    from zeroloss.scanner import Token
+    mint, user = Keypair().pubkey(), Keypair().pubkey()
+    body = struct.pack("<32sQQ?32sqQQQQ", bytes(mint), 500_000_000, 22_103_412_112_832, True, bytes(user),
+                       0, 37_000_000_000, 752_226_408_547_147, 7_000_000_000, 472_000_000_000_000)
+    line = "Program data: " + base64.b64encode(pumplogs.TRADE_EVENT + body + b"\0" * 64).decode()
+    note = {"params": {"result": {"context": {"slot": 7}, "value": {"err": None, "logs": ["Program log: x", line]}}}}
+    [t] = pumplogs.trades(note)
+    assert t["mint"] == str(mint) and t["txType"] == "buy" and t["slot"] == 7
+    assert t["vTokensInBondingCurve"] == pytest.approx(752_226_408.547147)
+    assert t["marketCapSol"] == pytest.approx(37 / 752_226_408.547147 * 1e9)
+    assert pumplogs.trades({"params": {"result": {"value": {"err": {"x": 1}, "logs": [line]}}}}) == []
+
+    tok = Token({"mint": "M", "traderPublicKey": "DEV", "bondingCurveKey": "BC",
+                 "vTokensInBondingCurve": 1.04e9, "initialBuy": 30_000_000, "marketCapSol": 30}, set())
+    tok.on_trade({"traderPublicKey": "DEV", "txType": "buy", "tokenAmount": 30_000_000, "slot": 100})  # create tx
+    tok.on_trade({"traderPublicKey": "SNIPER", "txType": "buy", "tokenAmount": 5e6, "slot": 100})
+    tok.on_trade({"traderPublicKey": "LATE", "txType": "buy", "tokenAmount": 5e6, "slot": 101})
+    tok.on_trade({"traderPublicKey": "DEV", "txType": "sell", "tokenAmount": 10_000_000, "slot": 102})
+    s = tok.snapshot()
+    assert s["block0_buyers"] == 1 and s["dev_pct"] == pytest.approx(2.0) and s["dev_sold_10m"]

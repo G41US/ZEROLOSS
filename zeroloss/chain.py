@@ -43,7 +43,7 @@ def funder(wallet):
         found = None
         if sigs and len(sigs) < 1000:  # 1000+ txs = established wallet, not a fresh bundle wallet
             tx = rpc("getTransaction", [sigs[-1]["signature"],
-                                        {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0}])
+                                        {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1}])
             inner = [i for g in (tx["meta"].get("innerInstructions") or []) for i in g["instructions"]]
             for ix in tx["transaction"]["message"]["instructions"] + inner:
                 p = ix.get("parsed")
