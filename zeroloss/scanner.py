@@ -73,7 +73,7 @@ class Token:
     def __init__(self, m, ruggers):
         self.mint, self.symbol = m["mint"], m.get("symbol", "")
         self.creator, self.curve = m["traderPublicKey"], m["bondingCurveKey"]
-        self.born = self.updated = time.time()
+        self.born = time.time()
         self.v_tokens = m["vTokensInBondingCurve"]
         self.dev_balance = m.get("initialBuy") or 0
         self.dev_sold_10m = False
@@ -84,7 +84,7 @@ class Token:
 
     def on_trade(self, t):
         now = time.time()
-        self.updated, self.v_tokens = now, t["vTokensInBondingCurve"]
+        self.v_tokens = t["vTokensInBondingCurve"]
         self.mcap = t.get("marketCapSol") or self.mcap
         self.ath = max(self.ath, self.mcap)
         who = t["traderPublicKey"]
@@ -108,7 +108,6 @@ class Token:
             "block0_buyers": len(self.early_buyers),
             "known_rugger": self.rugger,
             "curve_pct": curve_pct(self.v_tokens),
-            "data_age_s": now - self.updated,
         }
 
 
@@ -121,6 +120,8 @@ def db():
 
 async def check(tok, con):
     snap = tok.snapshot()
+    # stale = the feed itself went quiet (source failure), not a token with no trades
+    snap["data_age_s"] = time.time() - (STATE["last_msg"] or 0)
     cheap = [r for r in SCANNER_RULES if r != "top10"]
     passed, result = evaluate(snap, cheap)
     if passed:  # only spend Helius calls on tokens that survive the free checks
