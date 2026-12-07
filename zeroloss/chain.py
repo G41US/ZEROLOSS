@@ -59,3 +59,64 @@ def max_shared_funder(wallets):
     # shortcut: an exchange hot wallet funding many unrelated buyers also counts; add a CEX allowlist if it false-flags
     c = Counter(f for f in map(funder, wallets) if f)
     return c.most_common(1)[0][::-1] if c else (0, None)
+
+
+WSOL = "So11111111111111111111111111111111111111112"
+VENUES = {"6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P": "pump curve", "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA": "pumpswap"}
+
+
+def tx_trade(tx, wallet):
+    """A swap by `wallet` in this transaction, from its balance changes (works on any DEX), or None.
+    -> {ts, sig, mint, side, tokens, sol, price, venue}; price is SOL per token."""
+    if not tx or tx["meta"].get("err"):
+        return None
+    meta, keys = tx["meta"], tx["transaction"]["message"]["accountKeys"]
+    keys = [k if isinstance(k, str) else k["pubkey"] for k in keys]
+    if wallet not in keys:
+        return None
+    i = keys.index(wallet)
+    sol = (meta["postBalances"][i] - meta["preBalances"][i] + (meta["fee"] if i == 0 else 0)) / 1e9
+
+    def bal(rows):
+        out = {}
+        for b in rows or []:
+            if b.get("owner") == wallet:
+                a = b["uiTokenAmount"]
+                out[b["mint"]] = out.get(b["mint"], 0) + (float(a["amount"]) / 10 ** a["decimals"])
+        return out
+
+    pre, post = bal(meta.get("preTokenBalances")), bal(meta.get("postTokenBalances"))
+    deltas = {m: post.get(m, 0) - pre.get(m, 0) for m in set(pre) | set(post)}
+    sol += deltas.pop(WSOL, 0)  # wrapped SOL counts as SOL
+    deltas = {m: d for m, d in deltas.items() if abs(d) > 1e-9}
+    if len(deltas) != 1:
+        return None  # not a simple one-token swap (transfer, multi-hop, airdrop)
+    (mint, tokens), = deltas.items()
+    if tokens * sol >= 0 or abs(sol) < 1e-6:
+        return None  # token and SOL must move in opposite directions
+    logs = " ".join(meta.get("logMessages") or [])
+    venue = next((v for p, v in VENUES.items() if p in logs), "other")
+    return {"ts": tx.get("blockTime"), "sig": tx["transaction"]["signatures"][0], "mint": mint,
+            "side": "buy" if tokens > 0 else "sell", "tokens": abs(tokens), "sol": abs(sol),
+            "price": abs(sol) / abs(tokens), "venue": venue}
+
+
+def wallet_trades(wallet, since_ts, max_tx=3000):
+    """All swaps by a wallet since `since_ts`, oldest first. One getTransaction per signature."""
+    out, before = [], None
+    while len(out) < max_tx:
+        opts = {"limit": 1000, **({"before": before} if before else {})}
+        sigs = rpc("getSignaturesForAddress", [wallet, opts])
+        if not sigs:
+            break
+        for s in sigs:
+            if (s.get("blockTime") or 0) < since_ts:
+                return sorted(out, key=lambda t: t["ts"] or 0)
+            if s["err"]:
+                continue
+            t = tx_trade(rpc("getTransaction", [s["signature"], {"encoding": "json",
+                                                                 "maxSupportedTransactionVersion": 1}]), wallet)
+            if t:
+                out.append(t)
+        before = sigs[-1]["signature"]
+    return sorted(out, key=lambda t: t["ts"] or 0)

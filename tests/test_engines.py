@@ -223,12 +223,12 @@ def test_copy_mode_mirrors_wallet(tmp_path, monkeypatch):
     asyncio.run(app.cmd(f"/copy {W}"))
     asyncio.run(app.cmd("/copy notawallet"))
     assert app.copy_wallets == {W} and app.db.get("copy_wallets") == W and "Send:" in out[-1]
-    buy = {"txType": "buy", "mint": "M", "traderPublicKey": W, "marketCapSol": 40, "vTokensInBondingCurve": 8e8}
-    asyncio.run(app.on_message(None, buy))
-    asyncio.run(app.on_message(None, buy))  # adding to their bag: no second entry
+    buy = {"mint": "M", "side": "buy", "price": 40 / 1e9, "venue": "pumpswap", "tokens": 1, "sol": 1}
+    asyncio.run(app.copy(buy, W))
+    asyncio.run(app.copy(buy, W))  # adding to their bag: no second entry
     [t] = [p for p in app.trader.open.values() if p["mode"] == "copy"]
-    assert t["size_sol"] == pytest.approx(0.02) and t["curve_phase"] == "20-70"
-    asyncio.run(app.on_message(None, {**buy, "txType": "sell", "marketCapSol": 60}))
+    assert t["size_sol"] == pytest.approx(0.02) and t["curve_phase"] == "GRAD"
+    asyncio.run(app.copy({**buy, "side": "sell", "price": 60 / 1e9}, W))
     assert not app.trader.open
     row = app.trader.db.run("select mode, reason_out, pnl_sol from trades")[0]
     assert row[0] == "copy" and row[1].endswith("sold") and row[2] > 0
@@ -295,3 +295,18 @@ def test_compare_accounts():
     lines = out.splitlines()
     assert lines[1].startswith("C wait+smart exits: +0.0100 SOL | 1 closed, 100% wins") and "1 open" in lines[1]
     assert "Copy wallets: no closed trades" in out
+
+
+def test_profile_habits():
+    from zeroloss.profile import profile, text
+    T = lambda ts, mint, side, sol, tok, venue="pumpswap": {"ts": NOON + ts, "mint": mint, "side": side, "sol": sol,
+                                                            "tokens": tok, "price": sol / tok, "venue": venue}
+    trades = [T(0, "A", "buy", 1, 1e6), T(600, "A", "sell", 1.5, 1e6),             # 1.5x win, 10 min
+              T(0, "B", "buy", 1, 1e6), T(60, "B", "sell", 0.7, 1e6),              # 0.7x loss, 1 min
+              T(0, "C", "buy", 2, 1e6), T(30, "C", "buy", 2, 1e6),                 # scaled in, still holding
+              T(0, "OLD", "sell", 5, 1e6, "other")]                                # bought before the window: ignored
+    p = profile(trades, 1)
+    assert p["tokens"] == 3 and p["closed"] == 2 and p["win_rate"] == 0.5 and p["pnl_sol"] == pytest.approx(0.2)
+    assert p["hold_min"] == {"win_median": 10.0, "loss_median": 1.0}
+    assert p["exit_multiple"]["win_median"] == 1.5 and p["exit_multiple"]["worst"] == 0.7
+    assert p["venues"] == {"pumpswap": 3} and "Win rate 50%" in text("WALLET", p)

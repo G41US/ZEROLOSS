@@ -10,6 +10,7 @@ HELP = """Commands:
 /copy <wallet> - paper-copy a wallet
 /uncopy <wallet> - stop copying it
 /copies - list copied wallets
+/profile - a wallet's habits: /profile <wallet> [days]
 /narratives - run the narrative scan now
 /review - weekly review now"""
 

@@ -13,7 +13,7 @@ from pathlib import Path
 
 import websockets
 
-from zeroloss import chain, narrative, pumplogs, review
+from zeroloss import chain, narrative, profile, pumplogs, review
 from zeroloss.autopsy import autopsy, phase, report_text
 from zeroloss.chain import SUPPLY
 from zeroloss.db import connect
@@ -256,6 +256,10 @@ class App:
     async def schedule(self, now):
         local = datetime.fromtimestamp(now, LAGOS)
         today = local.strftime("%Y-%m-%d")
+        req = self.db.get("profile_request")
+        if req:
+            self.db.set("profile_request", "")
+            asyncio.create_task(self.cmd(f"/profile {req}"))
         if self.db.get("prune_day") != today:  # keep the free 500 MB database small
             self.db.set("prune_day", today)
             self.db.run("delete from tokens where ts < ?", (now - 3 * 86400,))
@@ -315,7 +319,25 @@ class App:
             else:
                 (self.copy_wallets.add if word == "/copy" else self.copy_wallets.discard)(addr)
                 self.db.set("copy_wallets", ",".join(sorted(self.copy_wallets)))
+                if getattr(self, "helius_ws", None):
+                    await self.helius_ws.close()  # reconnects and resubscribes with the new list
                 reply = f"{'Copying' if word == '/copy' else 'Stopped copying'} {addr}. Now copying {len(self.copy_wallets)} wallet(s)."
+        elif word == "/profile":
+            from solders.pubkey import Pubkey
+            parts = text.split()
+            try:
+                wallet = str(Pubkey.from_string(parts[1]))
+                days = min(30, max(1, int(parts[2]))) if len(parts) > 2 else 7
+            except Exception:
+                wallet = None
+            if not wallet:
+                reply = "Send: /profile <wallet address> [days, default 7]"
+            else:
+                await asyncio.to_thread(alert, f"Profiling {wallet[:6]}... over {days} days. Takes a few minutes.")
+                trades = await asyncio.to_thread(chain.wallet_trades, wallet, time.time() - days * 86400)
+                p = profile.profile(trades, days)
+                self.db.set(f"profile:{wallet}", json.dumps(p))
+                reply = profile.text(wallet, p)
         elif word == "/copies":
             reply = "Copying (paper):\n" + ("\n".join(sorted(self.copy_wallets)) or "none")
         elif word == "/paper":
@@ -352,36 +374,61 @@ class App:
                 return  # not a pump.fun bonding-curve launch
             self.tracked[mint] = Token(m, self.ruggers)
         elif kind in ("buy", "sell"):
-            who = m.get("traderPublicKey")
-            if who in self.copy_wallets and m.get("marketCapSol") and m.get("vTokensInBondingCurve"):
-                await self.copy(m, mint, who, kind)
             if mint in self.tracked:
                 self.tracked[mint].on_trade(m)
             if mint in self.trader.mints() and m.get("marketCapSol"):
                 await asyncio.to_thread(self.trader.on_price, mint, m["marketCapSol"] / SUPPLY, time.time())
 
-    async def copy(self, m, mint, who, kind):
-        """Copy mode (paper only): buy right after the wallet buys, at the price its buy left; exit when it sells."""
-        # shortcut: sees pump.fun bonding-curve trades only; the wallet's PumpSwap/Raydium trades are invisible
-        price, now = m["marketCapSol"] / SUPPLY, time.time()
+    async def copy(self, t, who):
+        """Copy mode (paper only), any DEX: buy at the wallet's own fill price, exit when it sells."""
+        now, mint = time.time(), t["mint"]
         tok = self.tracked.get(mint)
         sym = tok.symbol if tok else mint[:6]
-        if kind == "buy":
-            await asyncio.to_thread(self.trader.enter, mint, sym, price, f"copying {who[:4]}... buy",
-                                    phase(curve_pct(m["vTokensInBondingCurve"])), "none", 1.0, now, "copy")
+        ph = phase(curve_pct(tok.v_tokens)) if tok else ("GRAD" if t["venue"] == "pumpswap" else t["venue"])
+        if t["side"] == "buy":
+            await asyncio.to_thread(self.trader.enter, mint, sym, t["price"], f"copying {who[:4]}... ({t['venue']})",
+                                    ph, "none", 1.0, now, "copy")
         else:
-            await asyncio.to_thread(self.trader.close, mint, "copy", price, now, f"{who[:4]}... sold")
+            await asyncio.to_thread(self.trader.close, mint, "copy", t["price"], now, f"{who[:4]}... sold")
+
+    async def wallet_tx(self, sig, who):
+        """A copied wallet sent a transaction: read it once confirmed and mirror any swap."""
+        for _ in range(5):
+            tx = await asyncio.to_thread(chain.rpc, "getTransaction",
+                                         [sig, {"encoding": "json", "maxSupportedTransactionVersion": 1,
+                                                "commitment": "confirmed"}])
+            if tx:
+                t = chain.tx_trade(tx, who)
+                if t:
+                    await self.copy(t, who)
+                return
+            await asyncio.sleep(1.5)
 
     async def trade_feed(self):
-        """All pump.fun bonding-curve trades, free, from Helius logsSubscribe."""
+        """Helius websocket: every pump.fun curve trade (free) + every transaction of each copied wallet."""
         url = f"wss://mainnet.helius-rpc.com/?api-key={os.environ['HELIUS_API_KEY']}"
         async for ws in websockets.connect(url, max_size=None, ping_interval=30):
+            self.helius_ws = ws
             try:
                 await ws.send(json.dumps(pumplogs.subscribe_msg()))
+                wallets, subs = sorted(self.copy_wallets), {}
+                for i, w in enumerate(wallets):
+                    await ws.send(json.dumps({"jsonrpc": "2.0", "id": 100 + i, "method": "logsSubscribe",
+                                              "params": [{"mentions": [w]}, {"commitment": "confirmed"}]}))
                 async for raw in ws:
                     STATE["last_trade_msg"] = time.time()
                     try:
-                        for t in pumplogs.trades(json.loads(raw)):
+                        m = json.loads(raw)
+                        if m.get("id", 0) >= 100 and "result" in m:  # subscription confirmed: remember whose it is
+                            subs[m["result"]] = wallets[m["id"] - 100]
+                            continue
+                        who = subs.get(m.get("params", {}).get("subscription"))
+                        if who:
+                            v = m["params"]["result"]["value"]
+                            if not v.get("err"):
+                                asyncio.create_task(self.wallet_tx(v["signature"], who))
+                            continue
+                        for t in pumplogs.trades(m):
                             await self.on_message(ws, t)
                     except Exception:
                         traceback.print_exc()
