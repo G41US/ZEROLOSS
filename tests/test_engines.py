@@ -209,3 +209,26 @@ def test_trade_event_decode_and_slots():
     tok.on_trade({"traderPublicKey": "DEV", "txType": "sell", "tokenAmount": 10_000_000, "slot": 102})
     s = tok.snapshot()
     assert s["block0_buyers"] == 1 and s["dev_pct"] == pytest.approx(2.0) and s["dev_sold_10m"]
+
+
+def test_copy_mode_mirrors_wallet(tmp_path, monkeypatch):
+    import asyncio
+    import zeroloss.scanner as s
+    monkeypatch.setattr(s, "ROOT", tmp_path)
+    monkeypatch.setattr(s.time, "time", lambda: NOON)
+    app = s.App()
+    W = "G2nZaVMQmRQrRqq1Hpvdf45xUJDMgKejV47DBLmE7q4a"
+    out = []
+    monkeypatch.setattr(s, "alert", out.append)
+    asyncio.run(app.cmd(f"/copy {W}"))
+    asyncio.run(app.cmd("/copy notawallet"))
+    assert app.copy_wallets == {W} and app.db.get("copy_wallets") == W and "Send:" in out[-1]
+    buy = {"txType": "buy", "mint": "M", "traderPublicKey": W, "marketCapSol": 40, "vTokensInBondingCurve": 8e8}
+    asyncio.run(app.on_message(None, buy))
+    asyncio.run(app.on_message(None, buy))  # adding to their bag: no second entry
+    [t] = [p for p in app.trader.open.values() if p["mode"] == "copy"]
+    assert t["size_sol"] == pytest.approx(0.02) and t["curve_phase"] == "20-70"
+    asyncio.run(app.on_message(None, {**buy, "txType": "sell", "marketCapSol": 60}))
+    assert not app.trader.open
+    row = app.trader.db.run("select mode, reason_out, pnl_sol from trades")[0]
+    assert row[0] == "copy" and row[1].endswith("sold") and row[2] > 0

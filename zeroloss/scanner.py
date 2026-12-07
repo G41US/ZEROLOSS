@@ -14,7 +14,7 @@ from pathlib import Path
 import websockets
 
 from zeroloss import chain, narrative, pumplogs, review
-from zeroloss.autopsy import autopsy, report_text
+from zeroloss.autopsy import autopsy, phase, report_text
 from zeroloss.chain import SUPPLY
 from zeroloss.db import connect
 from zeroloss.rules import LAGOS, SCANNER_RULES, evaluate
@@ -142,6 +142,8 @@ class App:
         self.trader = Trader(self.db, alert)
         self.tracked = {}
         self.owner_pinned = bool(os.environ.get("TELEGRAM_CHAT_ID"))
+        seed = self.db.get("copy_wallets", os.environ.get("COPY_WALLETS", ""))
+        self.copy_wallets = {w.strip() for w in seed.split(",") if w.strip()}
         STATE["trader"] = self.trader
 
     # ---- per-token pipeline ----
@@ -275,13 +277,30 @@ class App:
                 t.live = True
                 bal = await asyncio.to_thread(t.balance)
                 reply = f"LIVE ON. Wallet {t._keypair_pub()}, usable {bal:.4f} SOL. /paper to stop."
+        elif word in ("/copy", "/uncopy"):
+            from solders.pubkey import Pubkey
+            addr = text.split()[1] if len(text.split()) > 1 else ""
+            try:
+                Pubkey.from_string(addr)
+            except Exception:
+                addr = ""
+            if not addr:
+                reply = f"Send: {word} <wallet address>"
+            else:
+                (self.copy_wallets.add if word == "/copy" else self.copy_wallets.discard)(addr)
+                self.db.set("copy_wallets", ",".join(sorted(self.copy_wallets)))
+                reply = f"{'Copying' if word == '/copy' else 'Stopped copying'} {addr}. Now copying {len(self.copy_wallets)} wallet(s)."
+        elif word == "/copies":
+            reply = "Copying (paper):\n" + ("\n".join(sorted(self.copy_wallets)) or "none")
         elif word == "/paper":
             t.live = False
             reply = "Live off. Paper mode."
         elif word == "/status":
             bal = await asyncio.to_thread(t.balance)
             pos = "\n".join(f"- {p['mode']} {p['symbol']} {p['size_sol']:.4f} SOL" for p in t.open.values()) or "- none"
+            cbal = await asyncio.to_thread(t.balance, "copy")
             reply = (f"Mode: {t.mode}{' (KILLED)' if t.killed() else ''}\nBalance: {bal:.4f} SOL\n"
+                     f"Copy account: {cbal:.4f} SOL ({len(self.copy_wallets)} wallets)\n"
                      f"Tracking {len(self.tracked)} launches\nOpen positions:\n{pos}")
         elif word == "/narratives":
             try:
@@ -289,10 +308,13 @@ class App:
             except Exception as e:
                 reply = f"Narrative scan failed: {e}"
         elif word == "/review":
-            week = [dict(zip(("opened", "size_sol", "pnl_sol", "curve_phase", "narrative_age", "rule_broken", "symbol"), r))
-                    for r in self.db.run("select opened, size_sol, pnl_sol, curve_phase, narrative_age, rule_broken, symbol"
-                                         " from trades where closed > ? and mode = ?", (time.time() - 7 * 86400, t.mode))]
-            reply = await asyncio.to_thread(review.report, week, t.mode)
+            reports = []
+            for mode in (t.mode, "copy"):
+                week = [dict(zip(("opened", "size_sol", "pnl_sol", "curve_phase", "narrative_age", "rule_broken", "symbol"), r))
+                        for r in self.db.run("select opened, size_sol, pnl_sol, curve_phase, narrative_age, rule_broken, symbol"
+                                             " from trades where closed > ? and mode = ?", (time.time() - 7 * 86400, mode))]
+                reports.append(await asyncio.to_thread(review.report, week, mode))
+            reply = "\n\n".join(reports)
         else:
             reply = HELP
         await asyncio.to_thread(alert, reply)
@@ -304,10 +326,25 @@ class App:
                 return  # not a pump.fun bonding-curve launch
             self.tracked[mint] = Token(m, self.ruggers)
         elif kind in ("buy", "sell"):
+            who = m.get("traderPublicKey")
+            if who in self.copy_wallets and m.get("marketCapSol") and m.get("vTokensInBondingCurve"):
+                await self.copy(m, mint, who, kind)
             if mint in self.tracked:
                 self.tracked[mint].on_trade(m)
             if mint in self.trader.mints() and m.get("marketCapSol"):
                 await asyncio.to_thread(self.trader.on_price, mint, m["marketCapSol"] / SUPPLY, time.time())
+
+    async def copy(self, m, mint, who, kind):
+        """Copy mode (paper only): buy right after the wallet buys, at the price its buy left; exit when it sells."""
+        # shortcut: sees pump.fun bonding-curve trades only; the wallet's PumpSwap/Raydium trades are invisible
+        price, now = m["marketCapSol"] / SUPPLY, time.time()
+        tok = self.tracked.get(mint)
+        sym = tok.symbol if tok else mint[:6]
+        if kind == "buy":
+            await asyncio.to_thread(self.trader.enter, mint, sym, price, f"copying {who[:4]}... buy",
+                                    phase(curve_pct(m["vTokensInBondingCurve"])), "none", 1.0, now, "copy")
+        else:
+            await asyncio.to_thread(self.trader.close, mint, "copy", price, now, f"{who[:4]}... sold")
 
     async def trade_feed(self):
         """All pump.fun bonding-curve trades, free, from Helius logsSubscribe."""

@@ -7,6 +7,9 @@ HELP = """Commands:
 /resume - lift the kill switch
 /live CONFIRM - switch live trading on (needs BOT_WALLET_KEY)
 /paper - switch live trading off
+/copy <wallet> - paper-copy a wallet
+/uncopy <wallet> - stop copying it
+/copies - list copied wallets
 /narratives - run the narrative scan now
 /review - weekly review now"""
 

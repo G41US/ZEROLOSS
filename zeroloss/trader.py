@@ -57,21 +57,23 @@ class Trader:
     def mints(self):
         return {t["mint"] for t in self.open.values()}
 
-    def balance(self):
-        if self.live:
+    def balance(self, mode=None):
+        """Usable SOL. 'paper' and 'copy' each get their own PAPER_START_SOL account."""
+        mode = mode or self.mode
+        if mode == "live":
             sol = rpc("getBalance", [self._keypair_pub()])["value"] / 1e9
             return min(sol, float(os.environ.get("LIVE_MAX_SOL", "0.07")))
-        closed = sum(r[0] or 0 for r in self.db.run("select pnl_sol from trades where mode = 'paper' and closed is not null"))
-        tied = sum(t["size_sol"] for t in self.open.values() if t["mode"] == "paper")
+        closed = sum(r[0] or 0 for r in self.db.run("select pnl_sol from trades where mode = ? and closed is not null", (mode,)))
+        tied = sum(t["size_sol"] for t in self.open.values() if t["mode"] == mode)
         return float(os.environ.get("PAPER_START_SOL", "1.0")) + closed - tied
 
-    def can_enter(self, now):
+    def can_enter(self, now, mode=None):
         if self.killed():
             return False, "kill switch on"
         if not trading_allowed(datetime.fromtimestamp(now, LAGOS)):
             return False, "night block 01:00-08:00"
         closed = self.db.run("select closed, pnl_sol from trades where mode = ? and closed is not null"
-                             " order by closed desc limit 5", (self.mode,))
+                             " order by closed desc limit 5", (mode or self.mode,))
         until = tilt_until(closed)
         if now < until:
             return False, f"tilt guard until {datetime.fromtimestamp(until, LAGOS):%H:%M}"
@@ -85,65 +87,75 @@ class Trader:
         with self.lock:
             return self._on_price(*a)
 
-    def _enter(self, mint, symbol, price, reason, phase, narrative_age, size_mult, now):
-        ok, why = self.can_enter(now)
-        if not ok or mint in self.mints() or size_mult <= 0:
+    def close(self, mint, mode, price, now, reason):
+        """Exit every open position of this mode in this mint (copy mode: the wallet sold)."""
+        with self.lock:
+            for t in [t for t in self.open.values() if t["mint"] == mint and t["mode"] == mode]:
+                self._sell(t, price, now, False, reason)
+
+    def _enter(self, mint, symbol, price, reason, phase, narrative_age, size_mult, now, mode=None):
+        mode = mode or self.mode
+        ok, why = self.can_enter(now, mode)
+        if not ok or size_mult <= 0 or any(t["mint"] == mint and t["mode"] == mode for t in self.open.values()):
             return None
-        n_open = sum(t["mode"] == self.mode for t in self.open.values())
-        size = position_size(self.balance(), n_open, self.live) * size_mult
+        n_open = sum(t["mode"] == mode for t in self.open.values())
+        size = position_size(self.balance(mode), n_open, mode == "live") * size_mult
         if size <= 0:
             return None
-        if self.live:
+        if mode == "live":
             try:
                 self._order("buy", mint, round(size, 6), True)
             except Exception as e:
                 self.alert(f"LIVE BUY FAILED {symbol}: {e}")
                 return None
         t = dict(zip(COLS, [None] * len(COLS)))
-        t.update(id=uuid.uuid4().hex, mode=self.mode, mint=mint, symbol=symbol, opened=now, entry=price,
+        t.update(id=uuid.uuid4().hex, mode=mode, mint=mint, symbol=symbol, opened=now, entry=price,
                  size_sol=size, tokens=fill(size, price), proceeds_sol=0.0, took_half=0, reason_in=reason,
                  rule_broken=0, curve_phase=phase, narrative_age=narrative_age,
                  fees_sol=size * FEE)
         self.open[t["id"]] = t
         self._save(t)
-        self.alert(f"{self.mode.upper()} ENTRY {symbol}: {size:.4f} SOL at {price * SUPPLY:.1f} SOL mcap\n"
-                   f"exits: 50% off at 2x, stop at -35%\nCA: {mint}")
+        exits = ("wallet sells, " if mode == "copy" else "") + "50% off at 2x, stop at -35%"
+        self.alert(f"{mode.upper()} ENTRY {symbol}: {size:.4f} SOL at {price * SUPPLY:.1f} SOL mcap\n"
+                   f"{reason}\nexits: {exits}\nCA: {mint}")
         return t
 
     def _on_price(self, mint, price, now):
         for t in [t for t in self.open.values() if t["mint"] == mint]:
             action = exit_action(t["entry"], price, bool(t["took_half"]))
-            if action == "HOLD":
-                continue
-            if self.killed() and t["mode"] == "live":
-                continue  # kill switch halts all live orders, exits included
-            half = action == "SELL_HALF"
-            sold = t["tokens"] / 2 if half else t["tokens"]
-            if t["mode"] == "live":
-                try:
-                    self._order("sell", mint, "50%" if half else "100%", False)
-                except Exception as e:
-                    if now - t.get("_failed", 0) > 60:  # one alert per minute while retrying
-                        self.alert(f"LIVE SELL FAILED {t['symbol']}: {e} (retrying on next price)")
-                        t["_failed"] = now
-                    continue
-            got = proceeds(sold, price)
-            t.update(tokens=t["tokens"] - sold, proceeds_sol=t["proceeds_sol"] + got, exit=price,
-                     fees_sol=t["fees_sol"] + sold * price * FEE, took_half=1 if half else t["took_half"])
-            if not half:
-                t.update(closed=now, pnl_sol=t["proceeds_sol"] - t["size_sol"],
-                         reason_out="stop -35%" if price <= t["entry"] * 0.65 else "exit after 2x")
-                del self.open[t["id"]]
-            self._save(t)
-            msg = (f"{t['mode'].upper()} {'TOOK 50% AT 2x' if half else 'CLOSED'} {t['symbol']}: "
-                   f"{price / t['entry']:.2f}x" + ("" if half else f", P&L {t['pnl_sol']:+.4f} SOL (fees+slippage incl.)"))
-            if not half and t["pnl_sol"] < 0:
-                msg += "\nTILT GUARD: no new entries for 60 min.\n" + self.hour_stats(now)
-            self.alert(msg)
+            if action != "HOLD":
+                half = action == "SELL_HALF"
+                self._sell(t, price, now, half, None if half else
+                           "stop -35%" if price <= t["entry"] * 0.65 else "exit after 2x")
 
-    def hour_stats(self, now):
+    def _sell(self, t, price, now, half, reason_out):
+        if self.killed() and t["mode"] == "live":
+            return  # kill switch halts all live orders, exits included
+        sold = t["tokens"] / 2 if half else t["tokens"]
+        if t["mode"] == "live":
+            try:
+                self._order("sell", t["mint"], "50%" if half else "100%", False)
+            except Exception as e:
+                if now - t.get("_failed", 0) > 60:  # one alert per minute while retrying
+                    self.alert(f"LIVE SELL FAILED {t['symbol']}: {e} (retrying on next price)")
+                    t["_failed"] = now
+                return
+        got = proceeds(sold, price)
+        t.update(tokens=t["tokens"] - sold, proceeds_sol=t["proceeds_sol"] + got, exit=price,
+                 fees_sol=t["fees_sol"] + sold * price * FEE, took_half=1 if half else t["took_half"])
+        if not half:
+            t.update(closed=now, pnl_sol=t["proceeds_sol"] - t["size_sol"], reason_out=reason_out)
+            del self.open[t["id"]]
+        self._save(t)
+        msg = (f"{t['mode'].upper()} {'TOOK 50% AT 2x' if half else 'CLOSED (' + reason_out + ')'} {t['symbol']}: "
+               f"{price / t['entry']:.2f}x" + ("" if half else f", P&L {t['pnl_sol']:+.4f} SOL (fees+slippage incl.)"))
+        if not half and t["pnl_sol"] < 0:
+            msg += "\nTILT GUARD: no new entries for 60 min.\n" + self.hour_stats(now, t["mode"])
+        self.alert(msg)
+
+    def hour_stats(self, now, mode=None):
         h = datetime.fromtimestamp(now, LAGOS).hour
-        rows = [r for r in self.db.run("select opened, pnl_sol from trades where closed is not null and mode = ?", (self.mode,))
+        rows = [r for r in self.db.run("select opened, pnl_sol from trades where closed is not null and mode = ?", (mode or self.mode,))
                 if datetime.fromtimestamp(r[0], LAGOS).hour == h]
         if not rows:
             return f"No past trades in the {h:02d}:00 hour."
