@@ -26,12 +26,10 @@ Add rugger wallets to `known_ruggers.csv`, one per line.
 
 The scanner gets new launches and trades from the PumpPortal websocket and checks holders with Helius only for tokens that pass the free checks. It logs each token whenever its result changes. It has no wallet and can't sign anything.
 
-## Host on Hugging Face (free, phone only)
+## Host on Render (free, phone only)
 
-1. huggingface.co → New Space → SDK **Docker** → Blank → Private.
-2. In the Space, edit `Dockerfile` and paste `space/Dockerfile` from this repo.
-3. Space Settings → Secrets: `HELIUS_API_KEY`, `TELEGRAM_BOT_TOKEN` (and optional `TELEGRAM_CHAT_ID`).
-4. Send `/start` to your bot. The Space's App tab is the status page.
+1. render.com → New → Web Service → this repo → Instance type **Free** (Docker is auto-detected).
+2. Environment: `HELIUS_API_KEY`, `TELEGRAM_BOT_TOKEN` (optional `TELEGRAM_CHAT_ID`).
+3. Free services sleep after 15 min with no visits: add a free cron-job.org job hitting the service URL every 10 min.
 
-After pushing new code: Space Settings → Factory rebuild.
-Free Spaces sleep after 48 h with no visits, and the log DB resets on restart.
+The service URL is the status page. Local data (the token log) resets on every restart.
