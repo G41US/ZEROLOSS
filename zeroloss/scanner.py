@@ -424,7 +424,9 @@ class App:
 
     async def trade_feed(self):
         """Keeps the Helius feed alive forever: any failure is recorded, then it reconnects."""
-        delay, use_public_until = 5, 0
+        # The firehose (every pump.fun trade) burns Helius free credits fast: use the public feed for it
+        # unless FEED=helius. Helius credits are then kept for the lookups (holders, funders, copy wallets).
+        delay, use_public_until = 5, (float("inf") if os.environ.get("FEED", "public") == "public" else 0)
         while True:
             public = time.time() < use_public_until
             STATE["feed_source"] = "public Solana RPC" if public else "Helius"

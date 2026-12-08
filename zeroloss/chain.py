@@ -20,7 +20,11 @@ def rpc(method, params, tries=4):
                 raise
             if i == tries - 1:
                 if "429" in str(e) or "Too Many" in str(e):
-                    return _rpc(method, params, PUBLIC_RPC)
+                    for url in filter(None, [os.environ.get("BACKUP_RPC_URL"), PUBLIC_RPC]):
+                        try:
+                            return _rpc(method, params, url)
+                        except Exception:
+                            continue
                 raise
             time.sleep(1.5 * (i + 1))
 
