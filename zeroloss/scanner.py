@@ -214,6 +214,17 @@ class App:
                                     age, narrative.SIZE[age], now, m)
         self.pending.append((tok, a, tok.price, now, age))
 
+    async def feed_watchdog(self, now):
+        quiet = now - (STATE.get("last_trade_msg") or STATE["started"])
+        down = quiet > 120
+        if down != STATE.get("feed_down", False):
+            STATE["feed_down"] = down
+            err = self.db.get("feed_error", "") if down else ""
+            msg = (f"TRADE FEED DOWN for {quiet / 60:.0f} min: no trades, so no entries or exits.\n"
+                   f"Last error: {err or 'none recorded'}\nCheck your Helius dashboard (credits / key).") if down \
+                else "Trade feed is back."
+            await asyncio.to_thread(alert, msg)
+
     async def run_pending(self, now):
         """Wait-entry accounts: 90 s after the signal, enter only if the price held."""
         for item in [p for p in self.pending if now - p[3] >= 90]:
@@ -233,6 +244,7 @@ class App:
             await asyncio.sleep(TICK_S)
             now = time.time()
             STATE["tracked"] = len(self.tracked)
+            await self.feed_watchdog(now)
             await asyncio.to_thread(self.trader.reload)
             await asyncio.to_thread(self.trader.time_stops, now)
             await self.run_pending(now)
@@ -411,9 +423,22 @@ class App:
             await asyncio.sleep(1.5)
 
     async def trade_feed(self):
+        """Keeps the Helius feed alive forever: any failure is recorded, then it reconnects."""
+        delay = 5
+        while True:
+            try:
+                await self._trade_feed()
+            except Exception as e:  # e.g. HTTP 401/429 on connect, which the websockets retry loop gives up on
+                err = f"{type(e).__name__}: {e}"[:300]
+                print(f"trade feed error: {err}", file=sys.stderr)
+                await asyncio.to_thread(self.db.set, "feed_error", f"{time.time():.0f} {err}")
+            await asyncio.sleep(delay)
+            delay = min(300, delay * 2)
+
+    async def _trade_feed(self):
         """Helius websocket: every pump.fun curve trade (free) + every transaction of each copied wallet."""
         url = f"wss://mainnet.helius-rpc.com/?api-key={os.environ['HELIUS_API_KEY']}"
-        async for ws in websockets.connect(url, max_size=None, ping_interval=30):
+        async for ws in websockets.connect(url, max_size=None, ping_interval=30, open_timeout=20):
             self.helius_ws = ws
             try:
                 await ws.send(json.dumps(pumplogs.subscribe_msg()))
