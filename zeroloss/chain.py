@@ -5,24 +5,32 @@ from collections import Counter
 SUPPLY = 1_000_000_000  # pump.fun fixed supply
 
 
+PUBLIC_RPC = "https://api.mainnet-beta.solana.com"
+
+
 def rpc(method, params, tries=4):
-    """Helius JSON-RPC, retrying rate limits, timeouts and dropped connections."""
+    """Helius JSON-RPC, retrying rate limits, timeouts and dropped connections.
+    If Helius keeps rate-limiting (free plan used up), fall back to the public Solana RPC."""
     for i in range(tries):
         try:
             return _rpc(method, params)
         except Exception as e:
             answered = isinstance(e, RuntimeError) and "429" not in str(e)  # a real RPC error: retrying won't help
-            if answered or i == tries - 1:
+            if answered:
+                raise
+            if i == tries - 1:
+                if "429" in str(e) or "Too Many" in str(e):
+                    return _rpc(method, params, PUBLIC_RPC)
                 raise
             time.sleep(1.5 * (i + 1))
 
 
-def _rpc(method, params):
+def _rpc(method, params, url=None):
     key = os.environ.get("HELIUS_API_KEY")
-    if not key:
+    if not key and not url:
         raise RuntimeError("HELIUS_API_KEY missing")
     req = urllib.request.Request(
-        f"https://mainnet.helius-rpc.com/?api-key={key}",
+        url or f"https://mainnet.helius-rpc.com/?api-key={key}",
         json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode(),
         {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=10) as r:

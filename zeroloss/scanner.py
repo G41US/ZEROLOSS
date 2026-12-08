@@ -220,9 +220,9 @@ class App:
         if down != STATE.get("feed_down", False):
             STATE["feed_down"] = down
             err = self.db.get("feed_error", "") if down else ""
-            msg = (f"TRADE FEED DOWN for {quiet / 60:.0f} min: no trades, so no entries or exits.\n"
+            msg = (f"TRADE FEED DOWN for {quiet / 60:.0f} min ({STATE.get('feed_source')}): no trades, no entries or exits.\n"
                    f"Last error: {err or 'none recorded'}\nCheck your Helius dashboard (credits / key).") if down \
-                else "Trade feed is back."
+                else f"Trade feed is back ({STATE.get('feed_source')})."
             await asyncio.to_thread(alert, msg)
 
     async def run_pending(self, now):
@@ -424,20 +424,26 @@ class App:
 
     async def trade_feed(self):
         """Keeps the Helius feed alive forever: any failure is recorded, then it reconnects."""
-        delay = 5
+        delay, use_public_until = 5, 0
         while True:
+            public = time.time() < use_public_until
+            STATE["feed_source"] = "public Solana RPC" if public else "Helius"
             try:
-                await self._trade_feed()
+                await self._trade_feed(public)
             except Exception as e:  # e.g. HTTP 401/429 on connect, which the websockets retry loop gives up on
                 err = f"{type(e).__name__}: {e}"[:300]
                 print(f"trade feed error: {err}", file=sys.stderr)
-                await asyncio.to_thread(self.db.set, "feed_error", f"{time.time():.0f} {err}")
+                await asyncio.to_thread(self.db.set, "feed_error", f"{time.time():.0f} {STATE['feed_source']}: {err}")
+                if "429" in err and not public:
+                    use_public_until, delay = time.time() + 3600, 1  # Helius limit hit: public RPC for an hour
+                    continue
             await asyncio.sleep(delay)
             delay = min(300, delay * 2)
 
-    async def _trade_feed(self):
+    async def _trade_feed(self, public=False):
         """Helius websocket: every pump.fun curve trade (free) + every transaction of each copied wallet."""
-        url = f"wss://mainnet.helius-rpc.com/?api-key={os.environ['HELIUS_API_KEY']}"
+        url = "wss://api.mainnet-beta.solana.com" if public else \
+            f"wss://mainnet.helius-rpc.com/?api-key={os.environ['HELIUS_API_KEY']}"
         async for ws in websockets.connect(url, max_size=None, ping_interval=30, open_timeout=20):
             self.helius_ws = ws
             try:
