@@ -25,7 +25,8 @@ from zeroloss.trader import VARIANTS, Trader
 FEED = "wss://pumpportal.fun/api/data"
 TICK_S = 15
 TRACK_S = 60 * 60        # watch each launch for its first hour
-V0, REAL0 = 1_073_000_000, 793_100_000  # initial virtual / real curve tokens
+V0, REAL0 = 1_073_000_000, 793_100_000
+COPY_LAG = 0.05  # copy mode: price moves ~5% against us between the wallet's trade and ours  # initial virtual / real curve tokens
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -398,9 +399,15 @@ class App:
                 await asyncio.to_thread(self.trader.on_price, mint, m["marketCapSol"] / SUPPLY, time.time())
 
     async def copy(self, t, who):
-        """Copy mode (paper only), any DEX: buy at the wallet's own fill price, exit when it sells."""
+        """Copy mode (paper only), any DEX: follow the wallet's buys and sells.
+        We can't fill where the wallet did: we only see its trade once it's confirmed. So we buy at the
+        worse of its fill and the live price after it, plus a lag penalty, and sell the same way round."""
         now, mint = time.time(), t["mint"]
         tok = self.tracked.get(mint)
+        live = tok.price if tok and tok.mcap else None
+        lag = 1 + COPY_LAG
+        t = {**t, "price": max(t["price"], live or 0) * lag if t["side"] == "buy"
+             else min(t["price"], live or t["price"]) / lag}
         sym = tok.symbol if tok else mint[:6]
         ph = phase(curve_pct(tok.v_tokens)) if tok else ("GRAD" if t["venue"] == "pumpswap" else t["venue"])
         if t["side"] == "buy":

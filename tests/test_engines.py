@@ -231,6 +231,7 @@ def test_copy_mode_mirrors_wallet(tmp_path, monkeypatch):
     asyncio.run(app.copy(buy, W))  # adding to their bag: no second entry
     [t] = [p for p in app.trader.open.values() if p["mode"] == "copy"]
     assert t["size_sol"] == pytest.approx(0.02) and t["curve_phase"] == "GRAD"
+    assert t["entry"] == pytest.approx(40 / 1e9 * 1.05)  # we fill after them, worse
     asyncio.run(app.copy({**buy, "side": "sell", "price": 60 / 1e9}, W))
     assert not app.trader.open
     row = app.trader.db.run("select mode, reason_out, pnl_sol from trades")[0]
@@ -313,3 +314,19 @@ def test_profile_habits():
     assert p["hold_min"] == {"win_median": 10.0, "loss_median": 1.0}
     assert p["exit_multiple"]["win_median"] == 1.5 and p["exit_multiple"]["worst"] == 0.7
     assert p["venues"] == {"pumpswap": 3} and "Win rate 50%" in text("WALLET", p)
+
+
+def test_copy_cannot_beat_a_sniper(tmp_path, monkeypatch):
+    """A sniper's own fill is far below the price after its buy: copy mode must pay the post-trade price."""
+    import asyncio
+    import zeroloss.scanner as s
+    monkeypatch.setattr(s, "ROOT", tmp_path)
+    monkeypatch.setattr(s.time, "time", lambda: NOON)
+    app = s.App()
+    app.trader.alert = lambda *_: None
+    tok = s.Token({"mint": "SN", "symbol": "SN", "traderPublicKey": "D", "bondingCurveKey": "B",
+                   "vTokensInBondingCurve": 8e8, "marketCapSol": 60}, set())
+    app.tracked["SN"] = tok
+    asyncio.run(app.copy({"mint": "SN", "side": "buy", "price": 30 / 1e9, "venue": "pump curve", "tokens": 1, "sol": 1}, "W"))
+    [p] = app.trader.open.values()
+    assert p["entry"] == pytest.approx(60 / 1e9 * 1.05)
