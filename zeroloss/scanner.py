@@ -215,6 +215,15 @@ class App:
                                     age, narrative.SIZE[age], now, m)
         self.pending.append((tok, a, tok.price, now, age))
 
+    async def profile_queue(self, reqs):
+        """Profile several wallets one after another (queued through the database)."""
+        STATE["profiling"] = True
+        try:
+            for r in reqs:
+                await self.cmd(f"/profile {r}")
+        finally:
+            STATE["profiling"] = False
+
     async def feed_watchdog(self, now):
         quiet = now - (STATE.get("last_trade_msg") or STATE["started"])
         down = quiet > 120
@@ -270,9 +279,9 @@ class App:
         local = datetime.fromtimestamp(now, LAGOS)
         today = local.strftime("%Y-%m-%d")
         req = self.db.get("profile_request")
-        if req:
+        if req and not STATE.get("profiling"):
             self.db.set("profile_request", "")
-            asyncio.create_task(self.cmd(f"/profile {req}"))
+            asyncio.create_task(self.profile_queue([r.strip() for r in req.split(",") if r.strip()]))
         if self.db.get("prune_day") != today:  # keep the free 500 MB database small
             self.db.set("prune_day", today)
             self.db.run("delete from tokens where ts < ?", (now - 3 * 86400,))
