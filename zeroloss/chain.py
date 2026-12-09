@@ -8,25 +8,30 @@ SUPPLY = 1_000_000_000  # pump.fun fixed supply
 PUBLIC_RPC = "https://api.mainnet-beta.solana.com"
 
 
+_helius_off_until = 0.0  # after a 429, skip Helius for a while instead of retrying it on every call
+
+
 def rpc(method, params, tries=4):
-    """Helius JSON-RPC, retrying rate limits, timeouts and dropped connections.
-    If Helius keeps rate-limiting (free plan used up), fall back to the public Solana RPC."""
-    for i in range(tries):
-        try:
-            return _rpc(method, params)
-        except Exception as e:
-            answered = isinstance(e, RuntimeError) and "429" not in str(e)  # a real RPC error: retrying won't help
-            if answered:
-                raise
-            if i == tries - 1:
-                if "429" in str(e) or "Too Many" in str(e):
-                    for url in filter(None, [os.environ.get("BACKUP_RPC_URL"), PUBLIC_RPC]):
-                        try:
-                            return _rpc(method, params, url)
-                        except Exception:
-                            continue
-                raise
-            time.sleep(1.5 * (i + 1))
+    """Helius JSON-RPC with retries. When Helius rate-limits (free plan used up), use BACKUP_RPC_URL,
+    then the public Solana RPC, and leave Helius alone for 10 minutes."""
+    global _helius_off_until
+    urls = [None] if time.time() >= _helius_off_until else []
+    urls += [u for u in (os.environ.get("BACKUP_RPC_URL"), PUBLIC_RPC) if u]
+    last = None
+    for url in urls:
+        for i in range(tries if url is None else 2):
+            try:
+                return _rpc(method, params, url)
+            except Exception as e:
+                last = e
+                limited = "429" in str(e) or "Too Many" in str(e)
+                if isinstance(e, RuntimeError) and not limited:
+                    raise  # a real RPC error: another endpoint won't help
+                if limited and url is None:
+                    _helius_off_until = time.time() + 600
+                    break
+                time.sleep(1.5 * (i + 1))
+    raise last
 
 
 def _rpc(method, params, url=None):
