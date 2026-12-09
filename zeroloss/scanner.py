@@ -278,6 +278,11 @@ class App:
     async def schedule(self, now):
         local = datetime.fromtimestamp(now, LAGOS)
         today = local.strftime("%Y-%m-%d")
+        stored = {w for w in (self.db.get("copy_wallets") or "").split(",") if w.strip()}
+        if stored != self.copy_wallets:  # list changed in the database: follow it
+            self.copy_wallets = stored
+            if getattr(self, "helius_ws", None):
+                await self.helius_ws.close()  # resubscribe with the new list
         req = self.db.get("profile_request")
         if req and not STATE.get("profiling"):
             self.db.set("profile_request", "")
