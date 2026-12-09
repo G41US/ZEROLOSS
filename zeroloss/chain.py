@@ -1,5 +1,5 @@
 """Solana reads via Helius RPC (free plan methods only)."""
-import json, os, time, urllib.request
+import json, os, threading, time, urllib.request
 from collections import Counter
 
 SUPPLY = 1_000_000_000  # pump.fun fixed supply
@@ -34,7 +34,22 @@ def rpc(method, params, tries=4):
     raise last
 
 
+MAX_RPS = float(os.environ.get("RPC_MAX_RPS", "12"))  # free plans: Alchemy 25/s, Helius 10/s
+_pace_lock, _next_slot = threading.Lock(), [0.0]
+
+
+def _pace():
+    """Space calls out so bursts (holder + funder checks) never trip the provider's per-second limit."""
+    with _pace_lock:
+        now = time.monotonic()
+        wait = _next_slot[0] - now
+        _next_slot[0] = max(now, _next_slot[0]) + 1 / MAX_RPS
+    if wait > 0:
+        time.sleep(wait)
+
+
 def _rpc(method, params, url=None):
+    _pace()
     key = os.environ.get("HELIUS_API_KEY")
     if not key and not url:
         raise RuntimeError("HELIUS_API_KEY missing")
