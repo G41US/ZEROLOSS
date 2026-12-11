@@ -145,10 +145,11 @@ def tx_trade(tx, wallet):
             "price": abs(sol) / abs(tokens), "venue": venue}
 
 
-def wallet_trades(wallet, since_ts, max_tx=3000, progress=None):
+def wallet_trades(wallet, since_ts, max_tx=3000, progress=None, max_scan=6000):
     """All swaps by a wallet since `since_ts`, oldest first. One getTransaction per signature."""
-    out, before = [], None
-    while len(out) < max_tx:
+    # shortcut: stops after max_scan signatures (spam-flooded wallets), so very busy wallets get a partial window
+    out, before, scanned = [], None, 0
+    while len(out) < max_tx and scanned < max_scan:
         opts = {"limit": 1000, **({"before": before} if before else {})}
         sigs = rpc("getSignaturesForAddress", [wallet, opts])
         if not sigs:
@@ -156,6 +157,11 @@ def wallet_trades(wallet, since_ts, max_tx=3000, progress=None):
         for s in sigs:
             if (s.get("blockTime") or 0) < since_ts:
                 return sorted(out, key=lambda t: t["ts"] or 0)
+            scanned += 1
+            if scanned >= max_scan:
+                break
+            if progress and scanned % 500 == 0:
+                progress(len(out), s.get("blockTime"))
             if s["err"]:
                 continue
             t = tx_trade(rpc("getTransaction", [s["signature"], {"encoding": "json",
