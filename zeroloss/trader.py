@@ -18,7 +18,7 @@ TILT_S = 3600
 # wait: enter 90 s after the signal, only if the price held (>= 97%). smart: time stop + trailing stop.
 VARIANTS = {"paper": {"wait": False, "smart": False, "min_score": 8},   # A: original rules
             "B": {"wait": True, "smart": False, "min_score": 8},
-            "C": {"wait": True, "smart": True, "min_score": 8},
+            "C": {"wait": True, "smart": True, "min_score": 8, "off": True},  # off: worst loser; open ones still exit
             "D": {"wait": True, "smart": True, "min_score": 9}}
 TIME_STOP_S = 1800   # smart exits: no trades for 30 min -> close at the last price
 TRAIL = 0.70         # smart exits: after the 2x half, close the rest 30% below its peak

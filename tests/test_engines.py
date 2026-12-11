@@ -270,7 +270,7 @@ def test_variants_wait_entry_and_smart_exits(tmp_path, monkeypatch):
     asyncio.run(app.run_pending(NOON + 60))
     assert modes("HELD") == ["paper"]                      # B/C wait the full 90 s
     asyncio.run(app.run_pending(NOON + 95))
-    assert modes("HELD") == ["B", "C", "paper"]            # D needs score 9
+    assert modes("HELD") == ["B", "paper"]                 # C is off; D needs score 9
     assert modes("SPIKE") == ["paper"]                     # spike: no wait-entry account bought
 
     t = app.trader

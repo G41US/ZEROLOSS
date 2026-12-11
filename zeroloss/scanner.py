@@ -207,7 +207,7 @@ class App:
         scan_ts, items = narrative.latest(self.db)
         age = narrative.tag(scan_ts, items, tok.symbol, tok.name, now)
         reason = f"{a['score_0_10']}/10; " + "; ".join(a["green_flags"][:3])
-        modes = [m for m, v in VARIANTS.items() if not v["wait"] and a["score_0_10"] >= v["min_score"]]
+        modes = [m for m, v in VARIANTS.items() if not v["wait"] and not v.get("off") and a["score_0_10"] >= v["min_score"]]
         if self.trader.live:
             modes.append("live")
         for m in modes:
@@ -244,7 +244,7 @@ class App:
                 continue  # it was a spike: skip
             reason = f"{a['score_0_10']}/10, held {tok.price / p0:.2f}x after 90s"
             for m, v in VARIANTS.items():
-                if v["wait"] and a["score_0_10"] >= v["min_score"]:
+                if v["wait"] and not v.get("off") and a["score_0_10"] >= v["min_score"]:
                     await asyncio.to_thread(self.trader.enter, tok.mint, tok.symbol, tok.price, reason,
                                             phase(curve_pct(tok.v_tokens)), age, narrative.SIZE[age], now, m)
 
